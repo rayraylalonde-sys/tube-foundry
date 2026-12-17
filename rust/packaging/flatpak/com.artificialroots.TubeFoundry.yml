@@ -1,0 +1,49 @@
+# Flatpak build of the Tube Foundry standalone (the recorder included). For Flathub, this file and cargo-sources.json
+# go in the flathub/com.artificialroots.TubeFoundry repository, with the `dir` source below replaced by this repository
+# at a release tag (type: git, url, tag, commit).
+#
+# cargo-sources.json lists every Rust crate so the build works offline; make it after any Cargo.lock change with
+#   python3 flatpak-cargo-generator.py rust/Cargo.lock -o rust/packaging/flatpak/cargo-sources.json
+# (from github.com/flatpak/flatpak-builder-tools). The Release workflow makes it and builds a test bundle.
+#
+# Local test build:
+#   flatpak-builder --user --install --force-clean build-dir rust/packaging/flatpak/com.artificialroots.TubeFoundry.yml
+id: com.artificialroots.TubeFoundry
+runtime: org.freedesktop.Platform
+runtime-version: '25.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: tube-foundry
+finish-args:
+  - --share=ipc
+  - --socket=x11
+  - --device=dri
+  # JACK through the desktop's PipeWire (the runtime's libjack is PipeWire's), and ALSA
+  - --filesystem=xdg-run/pipewire-0
+  - --socket=pulseaudio
+  - --device=all
+  # takes and mixes go in ~/Music/Tube Foundry Recordings; LOAD opens WAV/MP3/FLAC files and IRs from anywhere
+  - --filesystem=xdg-music
+  - --filesystem=home:ro
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/tube-foundry/cargo
+    CARGO_NET_OFFLINE: 'true'
+modules:
+  - name: tube-foundry
+    buildsystem: simple
+    subdir: rust
+    build-commands:
+      - cargo --offline fetch --manifest-path Cargo.toml --verbose
+      - cargo --offline build --release --locked --bin tube-foundry
+      - install -Dm755 target/release/tube-foundry /app/lib/tube-foundry/tube-foundry
+      - install -Dm755 packaging/linux/tube-foundry.sh /app/bin/tube-foundry
+      - install -Dm644 packaging/linux/com.artificialroots.TubeFoundry.desktop -t /app/share/applications
+      - install -Dm644 packaging/linux/com.artificialroots.TubeFoundry.metainfo.xml -t /app/share/metainfo
+      - for n in 16 24 32 48 64 128 256 512; do install -Dm644 ../assets/appicon/foundry_$n.png /app/share/icons/hicolor/${n}x${n}/apps/com.artificialroots.TubeFoundry.png; done
+    sources:
+      - type: dir
+        path: ../../..
+      - cargo-sources.json

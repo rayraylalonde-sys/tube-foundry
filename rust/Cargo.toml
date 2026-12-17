@@ -10,7 +10,7 @@ name = "jwala_plugin"
 crate-type = ["cdylib", "lib"]
 
 [[bin]]
-name = "jwala"
+name = "tube-foundry"
 path = "src/main.rs"
 
 [dependencies]

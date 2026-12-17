@@ -1,73 +1,53 @@
-# Builds Jwala (standalone app + VST3 + CLAP) for Windows, macOS and Linux.
-# Runs only when started by hand (Actions → Build → Run workflow). Every run uploads the packaged
-# binaries as workflow artifacts. Filling in "Release tag" (or running it on a `v*` tag) also
-# attaches them to a GitHub release for that tag, creating the tag on the built commit if needed.
+# Builds Tube Foundry for Linux: the standalone and plugin .deb packages, a plain .tar.gz, and a test Flatpak bundle.
+# Runs on every pull request, and by hand (Actions → Build → Run workflow). Filling in "Release tag" (or pushing a
+# `v*` tag) also attaches the packages to a GitHub release for that tag.
 name: Build
 
 on:
+  pull_request:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag (e.g. v0.1.0) — leave empty to only build
+        description: Release tag (e.g. v1.2.0). Leave empty to only build
         required: false
         type: string
+  push:
+    tags: ['v*']
 
 permissions:
   contents: write
 
-defaults:
-  run:
-    shell: bash
-    working-directory: rust
-
 jobs:
-  build:
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
-    # Linux builds inside an old distro: the binary needs at least the glibc it was linked against,
-    # so building on ubuntu-latest (glibc 2.39) fails with "GLIBC_2.xx not found" on most distros.
-    # Ubuntu 20.04 → glibc 2.31 (Debian 11+, Ubuntu 20.04+, Fedora 32+, Mint 20+, ...).
-    container: ${{ matrix.container }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: windows-x64, os: windows-latest }
-          # Apple Silicon + Intel in one universal binary, cross-compiled on the arm64 runner
-          - { name: macos-universal, os: macos-latest, targets: 'aarch64-apple-darwin,x86_64-apple-darwin' }
-          - { name: linux-x64,   os: ubuntu-latest, container: 'ubuntu:20.04' }
-
+  linux:
+    runs-on: ubuntu-latest
+    # built inside an older Ubuntu so it runs on older distros too (glibc 2.31: Ubuntu 20.04+, Debian 11+, Fedora 32+)
+    container: ubuntu:20.04
+    defaults:
+      run:
+        shell: bash
+        working-directory: rust
     steps:
-      # the bare container has no git/curl/zip; install the build dependencies before anything else
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        working-directory: .
+      - name: Install build dependencies
+        working-directory: /
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            ca-certificates curl git git-lfs zip build-essential pkg-config \
+            ca-certificates curl git zip build-essential pkg-config \
             libasound2-dev libjack-jackd2-dev \
             libx11-dev libx11-xcb-dev libxcursor-dev libxrandr-dev \
             libxcb1-dev libxcb-icccm4-dev libxcb-dri2-0-dev \
-            libgl1-mesa-dev libvulkan-dev \
-            perl make
+            libgl1-mesa-dev libvulkan-dev perl make
 
       - uses: actions/checkout@v4
-        with:
-          lfs: true
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.targets }}
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
 
-      # When releasing, stamp the tag's version (v1.2.3 → 1.2.3) into Cargo.toml and Cargo.lock so the
-      # plugin, the UI and the macOS bundles all report it; otherwise keep the version in Cargo.toml.
       - name: Set version
         env:
           TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name || '') }}
@@ -75,115 +55,43 @@ jobs:
           if [ -n "$TAG" ]; then
             version="${TAG#v}"
             if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-              echo "::error::Release tag '$TAG' isn't a version like v1.2.3"
-              exit 1
+              echo "::error::Release tag '$TAG' isn't a version like v1.2.3"; exit 1
             fi
             perl -0pi -e 's/^version = "[^"]*"/version = "'"$version"'"/m' Cargo.toml
             perl -0pi -e 's/(name = "jwala"\r?\nversion = ")[^"]*/${1}'"$version"'/' Cargo.lock
           else
             version=$(perl -ne 'if (/^version = "([^"]*)"/) { print $1; exit }' Cargo.toml)
           fi
-          echo "JWALA_VERSION=$version" >> "$GITHUB_ENV"
-          echo "Building Jwala $version"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Test
+        run: cargo test --release --locked --lib
 
       - name: Build
-        if: runner.os != 'macOS'
         run: cargo build --release --locked
 
-      - name: Build (macOS universal)
-        if: runner.os == 'macOS'
+      - name: Packages
         run: |
-          for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            cargo build --release --locked --target "$target"
-          done
-          # merge each arm64/x86_64 pair into one universal binary under target/release
-          mkdir -p target/release
-          for file in jwala libjwala_plugin.dylib; do
-            lipo -create \
-              "target/aarch64-apple-darwin/release/$file" \
-              "target/x86_64-apple-darwin/release/$file" \
-              -output "target/release/$file"
-          done
-          lipo -info target/release/jwala target/release/libjwala_plugin.dylib
+          bash packaging/linux/make-debs.sh "$VERSION"
+          # a plain archive too, for other distros
+          d="dist/tube-foundry-$VERSION-linux-x64"
+          mkdir -p "$d/Tube Foundry.vst3/Contents/x86_64-linux" "$d/icons"
+          cp target/release/tube-foundry "$d/"
+          cp target/release/libjwala_plugin.so "$d/Tube Foundry.vst3/Contents/x86_64-linux/Tube Foundry.so"
+          cp target/release/libjwala_plugin.so "$d/Tube Foundry.clap"
+          cp packaging/linux/com.artificialroots.TubeFoundry.desktop "$d/"
+          for n in 16 24 32 48 64 128 256 512; do cp "../assets/appicon/foundry_$n.png" "$d/icons/"; done
+          cp ../LICENSE ../README.md "$d/"
+          tar -C dist -czf "$d.tar.gz" "$(basename "$d")"
+          cd dist && sha256sum *.deb *.tar.gz > SHA256SUMS && cat SHA256SUMS
 
-      - name: Package (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          dist=dist/Jwala-${{ matrix.name }}
-          mkdir -p "$dist/Jwala.vst3/Contents/x86_64-win"
-          cp target/release/jwala.exe "$dist/Jwala.exe"
-          cp target/release/jwala_plugin.dll "$dist/Jwala.vst3/Contents/x86_64-win/Jwala.vst3"
-          cp target/release/jwala_plugin.dll "$dist/Jwala.clap"
-
-      - name: Package (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          dist=dist/Jwala-${{ matrix.name }}
-          # the standalone as an app bundle, so Finder and the Dock show its icon
-          app="$dist/Jwala.app/Contents"
-          mkdir -p "$app/MacOS" "$app/Resources"
-          cp target/release/jwala "$app/MacOS/jwala"
-          cp ../assets/appicon/Jwala.icns "$app/Resources/Jwala.icns"
-          sed "s/@VERSION@/$JWALA_VERSION/g" packaging/macos/Info.plist > "$app/Info.plist"
-          printf 'APPL????' > "$app/PkgInfo"
-          for kind in vst3 clap; do
-            bundle="$dist/Jwala.$kind/Contents"
-            mkdir -p "$bundle/MacOS"
-            cp target/release/libjwala_plugin.dylib "$bundle/MacOS/Jwala"
-            cat > "$bundle/Info.plist" <<EOF
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleExecutable</key><string>Jwala</string>
-            <key>CFBundleIdentifier</key><string>com.gvrocksnow.jwala.$kind</string>
-            <key>CFBundleName</key><string>Jwala</string>
-            <key>CFBundlePackageType</key><string>BNDL</string>
-            <key>CFBundleShortVersionString</key><string>$JWALA_VERSION</string>
-          </dict>
-          </plist>
-          EOF
-            echo "BNDL????" > "$bundle/PkgInfo"
-          done
-          # ad-hoc signature so Apple Silicon hosts will load the bundles
-          codesign --force --deep --sign - "$dist/Jwala.vst3" "$dist/Jwala.clap" "$dist/Jwala.app"
-
-      - name: Package (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          dist=dist/Jwala-${{ matrix.name }}
-          mkdir -p "$dist/Jwala.vst3/Contents/x86_64-linux"
-          cp target/release/jwala "$dist/Jwala"
-          cp target/release/libjwala_plugin.so "$dist/Jwala.vst3/Contents/x86_64-linux/Jwala.so"
-          cp target/release/libjwala_plugin.so "$dist/Jwala.clap"
-          # menu entry + icons, installed by install-linux.sh
-          cp packaging/linux/jwala.desktop packaging/linux/install-linux.sh "$dist/"
-          mkdir -p "$dist/icons"
-          for n in 16 24 32 48 64 128 256 512; do cp "../assets/appicon/jwala_$n.png" "$dist/icons/"; done
-          chmod +x "$dist/Jwala" "$dist/install-linux.sh"
-
-      # GPLv3 requires the license text to ship with the binaries
-      - name: Add license and readme
-        run: cp ../LICENSE ../README.md "dist/Jwala-${{ matrix.name }}/"
-
-      - name: Archive
-        run: |
-          cd dist
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            7z a "Jwala-$JWALA_VERSION-${{ matrix.name }}.zip" "Jwala-${{ matrix.name }}"
-          else
-            zip -ry "Jwala-$JWALA_VERSION-${{ matrix.name }}.zip" "Jwala-${{ matrix.name }}"
-          fi
-          # the app's updater refuses a download whose hash doesn't match this file
-          zipname="Jwala-$JWALA_VERSION-${{ matrix.name }}.zip"
-          if command -v sha256sum >/dev/null; then sha256sum "$zipname"; else shasum -a 256 "$zipname"; fi | cut -d' ' -f1 > "$zipname.sha256"
-          cat "$zipname.sha256"
-
-      # upload the zip rather than the folder: artifact storage drops Unix permissions (the executable bit)
       - uses: actions/upload-artifact@v4
         with:
-          name: Jwala-${{ env.JWALA_VERSION }}-${{ matrix.name }}
-          path: rust/dist/Jwala-${{ env.JWALA_VERSION }}-${{ matrix.name }}.zip
+          name: tube-foundry-${{ env.VERSION }}-linux
+          path: |
+            rust/dist/*.deb
+            rust/dist/*.tar.gz
+            rust/dist/SHA256SUMS
 
       - name: Attach to release
         if: inputs.tag != '' || startsWith(github.ref, 'refs/tags/v')
@@ -191,6 +99,38 @@ jobs:
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           target_commitish: ${{ github.sha }}
+          name: Tube Foundry ${{ env.VERSION }}
+          body: |
+            Tube Foundry ${{ env.VERSION }} for Linux.
+
+            - **tube-foundry_${{ env.VERSION }}_amd64.deb**: the app with the recorder. Double-click to install (Ubuntu, Kubuntu, Debian, Mint).
+            - **tube-foundry-plugin_${{ env.VERSION }}_amd64.deb**: the VST3 and CLAP plugin for your DAW, without the recorder.
+            - **tube-foundry-${{ env.VERSION }}-linux-x64.tar.gz**: both, for other distros.
+
+            Tube Foundry is a fork of [Jwala](https://github.com/gvrocksnow/jwala-amp-sim) by gvrocksnow, created by Ray-Ray Lalonde ([artificialroots.com](https://www.artificialroots.com/)). It is not affiliated with or distributed by the Jwala project. Thanks to gvrocksnow and the Jwala contributors.
           files: |
-            rust/dist/Jwala-${{ env.JWALA_VERSION }}-${{ matrix.name }}.zip
-            rust/dist/Jwala-${{ env.JWALA_VERSION }}-${{ matrix.name }}.zip.sha256
+            rust/dist/*.deb
+            rust/dist/*.tar.gz
+            rust/dist/SHA256SUMS
+
+  flatpak:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-25.08
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cargo sources for the offline build
+        run: |
+          pip3 install --break-system-packages aiohttp tomlkit PyYAML || pip3 install aiohttp tomlkit PyYAML
+          curl -sSLO https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/master/cargo/flatpak-cargo-generator.py
+          python3 flatpak-cargo-generator.py rust/Cargo.lock -o rust/packaging/flatpak/cargo-sources.json
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          bundle: tube-foundry.flatpak
+          manifest-path: rust/packaging/flatpak/com.artificialroots.TubeFoundry.yml
+          cache-key: flatpak-builder-${{ github.sha }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tube-foundry-cargo-sources
+          path: rust/packaging/flatpak/cargo-sources.json
