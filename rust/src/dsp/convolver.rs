@@ -517,26 +517,26 @@ fn voicing(fs: f64, model: usize) -> [Biquad; 8] {
     let mut f = [Biquad::default(); 8];
     match model {
         1 => {
-            // 2x12 alnico: looser lows, smooth mids, chimey top
-            f[0].high_pass(fs, 85.0, 0.7);
-            f[1].peak(fs, 105.0, 1.2, 3.0);
-            f[2].peak(fs, 600.0, 0.9, -1.5);
-            f[3].peak(fs, 1600.0, 1.5, 1.0);
-            f[4].peak(fs, 3200.0, 1.4, 4.5);
-            f[5].peak(fs, 5200.0, 3.0, 1.5);
-            f[6].low_pass(fs, 6600.0, 0.75);
-            f[7].low_pass(fs, 8000.0, 0.6);
+            // 2x12 alnico: lighter, looser lows, a smooth scoop and a bright, chimey top that reaches higher
+            f[0].high_pass(fs, 95.0, 0.7);
+            f[1].peak(fs, 110.0, 1.2, 1.0);
+            f[2].peak(fs, 650.0, 0.8, -2.5);
+            f[3].peak(fs, 1700.0, 1.3, 2.5);
+            f[4].peak(fs, 3400.0, 1.3, 6.5);
+            f[5].peak(fs, 5600.0, 2.5, 3.5);
+            f[6].low_pass(fs, 7800.0, 0.75);
+            f[7].low_pass(fs, 9500.0, 0.6);
         }
         2 => {
-            // 1x12 open back: lighter bass, airy, upper-mid bark
-            f[0].high_pass(fs, 100.0, 0.6);
-            f[1].peak(fs, 130.0, 1.0, 2.0);
-            f[2].peak(fs, 480.0, 1.2, -2.5);
-            f[3].peak(fs, 1100.0, 1.4, 2.0);
-            f[4].peak(fs, 2200.0, 1.6, 3.5);
-            f[5].peak(fs, 4300.0, 2.5, 2.0);
-            f[6].low_pass(fs, 6000.0, 0.7);
-            f[7].low_pass(fs, 7500.0, 0.6);
+            // 1x12 open back: thin, open bass, a deep low-mid dip and a forward, barking midrange
+            f[0].high_pass(fs, 135.0, 0.6);
+            f[1].peak(fs, 160.0, 1.0, 1.0);
+            f[2].peak(fs, 420.0, 1.0, -5.0);
+            f[3].peak(fs, 1100.0, 1.2, 5.0);
+            f[4].peak(fs, 2000.0, 1.5, 3.0);
+            f[5].peak(fs, 3800.0, 2.0, 1.5);
+            f[6].low_pass(fs, 5600.0, 0.7);
+            f[7].low_pass(fs, 7000.0, 0.6);
         }
         _ => {
             // 4x12 V30: tight thump, mid scoop, aggressive upper mids
@@ -642,6 +642,10 @@ fn mic_filters(fs: f64, model: usize, speaker: usize, mic: &Mic, steep: bool, re
         add(&|b| b.peak(fs, 6195.0, 2.62, 6.0));
         add(&|b| b.peak(fs, 6780.0, 9.0, -11.9));
         add(&|b| b.peak(fs, 7626.0, 2.99, -14.8));
+        // and its sealed back: a deep, tight thump and a darker upper midrange than the open cabs
+        add(&|b| b.low_shelf(fs, 130.0, 4.0));
+        add(&|b| b.peak(fs, 90.0, 1.6, 2.5));
+        add(&|b| b.peak(fs, 2600.0, 1.2, -2.5));
     }
     // speaker-to-speaker variation in the low resonance and the midrange (a recording has its own)
     if !real {
