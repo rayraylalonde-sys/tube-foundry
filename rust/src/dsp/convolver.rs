@@ -83,7 +83,7 @@ impl CabSetup {
 /// How many speakers a cab model has.
 pub fn speakers(model: usize) -> usize {
     match model {
-        1 => 2,
+        1 | V30_212 => 2,
         2 => 1,
         _ => 4,
     }
@@ -600,9 +600,81 @@ fn breakup_modes(fs: f64, model: usize, speaker: usize, jitter: f64) -> Vec<Mode
 /// layered on top.
 const V30_IRS: [&[u8]; 2] = [include_bytes!("../../../assets/ir/mesa_os_v30_a.wav"), include_bytes!("../../../assets/ir/mesa_os_v30_b.wav")];
 
-/// One speaker of the real V30 cab at `fs`.
-fn v30_ir(fs: f64, speaker: usize) -> Vec<f64> {
-    let mut r = hound::WavReader::new(std::io::Cursor::new(V30_IRS[speaker % 2])).expect("built-in IR");
+/// A cab recorded with one mic at several places on the cone, all close, from the dust cap's centre out to the cone's
+/// edge, and for some once from further back (see `assets/ir/SOURCE.md`).
+struct Placed {
+    near: &'static [&'static [u8]],
+    far: Option<&'static [u8]>,
+}
+
+/// 4x12 OPEN: a Hiwatt Maxwatt open-back 4x12, Sennheiser e906, the far one from 1 m.
+const OPEN_412: Placed = Placed {
+    near: &[
+        include_bytes!("../../../assets/ir/hiwatt_4x12_e906_centre.wav"),
+        include_bytes!("../../../assets/ir/hiwatt_4x12_e906_dustcap_edge.wav"),
+        include_bytes!("../../../assets/ir/hiwatt_4x12_e906_mid_cone.wav"),
+        include_bytes!("../../../assets/ir/hiwatt_4x12_e906_cone_edge.wav"),
+    ],
+    far: Some(include_bytes!("../../../assets/ir/hiwatt_4x12_e906_centre_1m.wav")),
+};
+
+/// 2x12 ALNICO: a Vox 2x12 with Celestion Alnico Blues, Sennheiser e906.
+const ALNICO_212: Placed = Placed {
+    near: &[
+        include_bytes!("../../../assets/ir/vox_alnico_blue_2x12_e906_centre.wav"),
+        include_bytes!("../../../assets/ir/vox_alnico_blue_2x12_e906_dustcap_edge.wav"),
+        include_bytes!("../../../assets/ir/vox_alnico_blue_2x12_e906_mid_cone.wav"),
+        include_bytes!("../../../assets/ir/vox_alnico_blue_2x12_e906_cone_edge.wav"),
+    ],
+    far: Some(include_bytes!("../../../assets/ir/vox_alnico_blue_2x12_e906_centre_far.wav")),
+};
+
+/// 2x12 V30: an Orange 2x12 with Celestion Vintage 30s, Shure SM57 at five places from the cap to the cone's edge.
+const ORANGE_212: Placed = Placed {
+    near: &[
+        include_bytes!("../../../assets/ir/orange_2x12_v30_sm57_a.wav"),
+        include_bytes!("../../../assets/ir/orange_2x12_v30_sm57_b.wav"),
+        include_bytes!("../../../assets/ir/orange_2x12_v30_sm57_c.wav"),
+        include_bytes!("../../../assets/ir/orange_2x12_v30_sm57_d.wav"),
+        include_bytes!("../../../assets/ir/orange_2x12_v30_sm57_e.wav"),
+    ],
+    far: None,
+};
+
+/// 1x12: a Marshall ST20C open-back 1x12 combo with a Celestion G12M-65 Creamback, Sennheiser e906 off axis at the
+/// cone's edge (see `assets/ir/SOURCE.md`).
+const OPEN_112: &[u8] = include_bytes!("../../../assets/ir/marshall_1x12_g12m65_e906_cone_edge_offaxis.wav");
+
+/// One speaker of a cab recorded with a single mic (the 4x12 V30 has a recording per speaker, the 1x12 one) at `fs`.
+fn single_ir(fs: f64, model: usize, speaker: usize) -> Vec<f64> {
+    decode_ir(fs, if model == 2 { OPEN_112 } else { V30_IRS[speaker % 2] })
+}
+
+/// A `Placed` cab with the mic where `m` puts it: the recordings either side of its place on the cone blended, and
+/// moving towards the far one as it is pulled back (all the way at 1 m).
+fn placed_ir(fs: f64, set: &Placed, m: &Mic) -> Vec<f64> {
+    let unit = |mut h: Vec<f64>| {
+        let e = h.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-12);
+        h.iter_mut().for_each(|v| *v /= e);
+        h
+    };
+    let mix = |a: &[f64], b: &[f64], t: f64| -> Vec<f64> {
+        let at = |h: &[f64], i: usize| h.get(i).copied().unwrap_or(0.0);
+        (0..a.len().max(b.len())).map(|i| (1.0 - t) * at(a, i) + t * at(b, i)).collect()
+    };
+    let x = m.pos.clamp(0.0, 1.0) as f64 * (set.near.len() - 1) as f64;
+    let k = (x.floor() as usize).min(set.near.len() - 2);
+    let near = mix(&unit(decode_ir(fs, set.near[k])), &unit(decode_ir(fs, set.near[k + 1])), x - k as f64);
+    let far = ((m.cm as f64 - 1.0) / 99.0).clamp(0.0, 1.0);
+    match set.far {
+        Some(f) if far > 0.0 => mix(&near, &unit(decode_ir(fs, f)), far),
+        _ => near,
+    }
+}
+
+/// A built-in IR file at `fs`, first channel.
+fn decode_ir(fs: f64, bytes: &[u8]) -> Vec<f64> {
+    let mut r = hound::WavReader::new(std::io::Cursor::new(bytes)).expect("built-in IR");
     let spec = r.spec();
     let ch = spec.channels.max(1) as usize;
     let x: Vec<f32> = match spec.sample_format {
@@ -622,8 +694,9 @@ fn convolve(a: &[f64], b: &[f64], len: usize) -> Vec<f64> {
 }
 
 /// The filters for one mic on one speaker. With `real`, only the mic's own colour and placement: the speaker and its
-/// cabinet come from a recording (`v30_ir`).
-fn mic_filters(fs: f64, model: usize, speaker: usize, mic: &Mic, steep: bool, real: bool) -> Vec<Biquad> {
+/// cabinet come from a recording (`single_ir`, `placed_ir`).
+/// With `placed` too, the mic's place is in the recordings (`placed_ir`), and with `far_rec` its distance, so those aren't added.
+fn mic_filters(fs: f64, model: usize, speaker: usize, mic: &Mic, real: bool, placed: bool, far_rec: bool) -> Vec<Biquad> {
     let pos = mic.pos.clamp(0.0, 1.0) as f64;
     // distance in units of 30 cm past the grille, and how much of it is beyond ordinary close miking
     let d = ((mic.cm as f64 - 1.0) / 30.0).max(0.0);
@@ -636,17 +709,6 @@ fn mic_filters(fs: f64, model: usize, speaker: usize, mic: &Mic, steep: bool, re
         set(&mut b);
         v.push(b);
     };
-    if steep {
-        // 4x12 CLOSED: the cliff above 6 kHz measured on recordings of a real closed-back 4x12 (6 -> 7.5 kHz falls about
-        // 25 dB there, 8 dB in the V30 cab's voicing; nothing below 6 kHz moves)
-        add(&|b| b.peak(fs, 6195.0, 2.62, 6.0));
-        add(&|b| b.peak(fs, 6780.0, 9.0, -11.9));
-        add(&|b| b.peak(fs, 7626.0, 2.99, -14.8));
-        // and its sealed back: a deep, tight thump and a darker upper midrange than the open cabs
-        add(&|b| b.low_shelf(fs, 130.0, 4.0));
-        add(&|b| b.peak(fs, 90.0, 1.6, 2.5));
-        add(&|b| b.peak(fs, 2600.0, 1.2, -2.5));
-    }
     // speaker-to-speaker variation in the low resonance and the midrange (a recording has its own)
     if !real {
         let mut spk = Rng(0xA11C_E000 ^ (model as u64 * 31 + speaker as u64 * 7 + 3));
@@ -670,8 +732,10 @@ fn mic_filters(fs: f64, model: usize, speaker: usize, mic: &Mic, steep: bool, re
         }
         kind => {
             let (shelf, lp) = place(pos);
-            add(&|b| b.high_shelf(fs, 2500.0, shelf));
-            add(&|b| b.low_pass(fs, lp, 0.7));
+            if !placed {
+                add(&|b| b.high_shelf(fs, 2500.0, shelf));
+                add(&|b| b.low_pass(fs, lp, 0.7));
+            }
             match kind {
                 M421 => {
                     // fuller low mids and a wider, less peaky top than the 57
@@ -700,9 +764,12 @@ fn mic_filters(fs: f64, model: usize, speaker: usize, mic: &Mic, steep: bool, re
         }
     }
     // proximity effect: it fades with distance, quickly at first
-    add(&|b| b.low_shelf(fs, 180.0, if d <= 1.0 { 3.5 - 8.0 * d } else { -4.5 - 1.4 * (d - 1.0) }));
-    // pulled back, the harshness smooths out; turned off axis, the beam misses the mic and the fizz goes
-    add(&|b| b.high_shelf(fs, 3000.0, -3.0 * far));
+    // pulled back, the harshness smooths out (unless a recording from further back says how); turned off axis, the
+    // beam misses the mic and the fizz goes
+    if !far_rec {
+        add(&|b| b.low_shelf(fs, 180.0, if d <= 1.0 { 3.5 - 8.0 * d } else { -4.5 - 1.4 * (d - 1.0) }));
+        add(&|b| b.high_shelf(fs, 3000.0, -3.0 * far));
+    }
     add(&|b| b.high_shelf(fs, 2800.0, -5.0 * off));
     add(&|b| b.peak(fs, 4500.0, 1.2, -2.0 * off));
     let scale = scale * (1.0 - 0.3 * far.min(1.0)) * (1.0 - 0.3 * off.min(1.0));
@@ -837,16 +904,35 @@ fn delayed(h: &[f32], samples: f64) -> Vec<f32> {
 
 /// The left and right IRs of a built-in cab with its mics.
 fn builtin_cab(fs: f64, s: &CabSetup) -> [Vec<f32>; 2] {
-    // the closed 4x12 is the V30 cab with a real one's steep top
-    let (model, steep) = if s.model as usize == CLOSED { (0, true) } else { ((s.model as usize).min(2), false) };
+    // (laid out as the 4x12, 2x12 or 1x12 they are)
+    let model = match s.model as usize {
+        OPEN | 3 => 0, // (the user IR's slot with no file loaded plays the 4x12 V30)
+        V30_212 => 1,
+        m => m.min(2),
+    };
     let len = (fs * BUILTIN_SECONDS) as usize;
     let n_spk = speakers(model).max(2); // (the 1x12's right channel is a second spot on its one speaker)
-    // the 4x12 V30 is a real cab, recorded
-    let real = s.model == 0;
-    let one = |speaker: usize, m: &Mic| {
-        let h = min_phase_ir(fs, &mic_filters(fs, model, speaker, m, steep, real), len);
+    // every built-in cab is a real one, recorded: the 4x12 V30 and the 1x12 with one mic, the open 4x12 and the 2x12s
+    // with a recording for each place on the cone
+    let set = match s.model as usize {
+        OPEN => Some(&OPEN_412),
+        1 => Some(&ALNICO_212),
+        V30_212 => Some(&ORANGE_212),
+        _ => None,
+    };
+    let (real, placed) = (true, set.is_some());
+    let one = |speaker: usize, m: &Mic, right: bool| {
+        // (a cab recorded with one speaker's sound has its right channel from a second spot a little along the same
+        // cone, the left where the mic is; the V30 has a recording of a second speaker instead)
+        let spot = |m: &Mic| Mic { pos: if m.pos > 0.8 { m.pos - 0.2 } else { m.pos + 0.2 }, ..*m };
+        let m = &if (set.is_some() || model == 2) && right { spot(m) } else { *m };
+        let h = min_phase_ir(fs, &mic_filters(fs, model, speaker, m, real, placed, set.is_some_and(|s| s.far.is_some())), len);
         if real {
-            return convolve(&v30_ir(fs, speaker), &h, len).iter().map(|&v| v as f32).collect();
+            let ir = match set {
+                None => single_ir(fs, model, speaker),
+                Some(set) => placed_ir(fs, set, m),
+            };
+            return convolve(&ir, &h, len).iter().map(|&v| v as f32).collect();
         }
         let seed = 0xD1A0 + m.kind as u64 * 0x10 + (model as u64 * 0x1000 + speaker as u64 * 0x100);
         add_cabinet(fs, model, &h, seed, bleed(model, m.cm as f64))
@@ -859,7 +945,7 @@ fn builtin_cab(fs: f64, s: &CabSetup) -> [Vec<f32>; 2] {
         .iter()
         .zip(s.speaker)
         .map(|(m, spk)| {
-            let mut p = [0, 1].map(|c| one((spk as usize + c) % n_spk, m));
+            let mut p = [0, 1].map(|c| one((spk as usize + c) % n_spk, m, c == 1));
             let g = (1.0 / band_stats(&p[0], fs).1).sqrt() as f32;
             p.iter_mut().for_each(|h| h.iter_mut().for_each(|v| *v *= g));
             p
@@ -871,9 +957,9 @@ fn builtin_cab(fs: f64, s: &CabSetup) -> [Vec<f32>; 2] {
     for (p, g) in sets.iter().zip(share) {
         sum.iter_mut().zip(&p[0]).for_each(|(o, v)| *o += g * v);
     }
-    // (the trim takes back what the breakup peaks add on real playing, measured on the presets)
-    const TRIM: [f64; 3] = [0.87, 0.79, 0.785];
-    let g = (TRIM[model] * (reference_power(fs, model) / band_stats(&sum, fs).1).sqrt()) as f32;
+    // (all of them recordings now, they're set to the same level: the 4x12 V30's, as 1.1 had it)
+    const TRIM: f64 = 0.87;
+    let g = (TRIM * (reference_power(fs, 0) / band_stats(&sum, fs).1).sqrt()) as f32;
     std::array::from_fn(|c| {
         let mut out = vec![0.0f32; len];
         for (k, p) in sets.iter().enumerate() {
@@ -887,8 +973,11 @@ fn builtin_cab(fs: f64, s: &CabSetup) -> [Vec<f32>; 2] {
     })
 }
 
-/// The cab model with the steep top.
-pub const CLOSED: usize = 4;
+/// The open-back 4x12 (until 1.2 the closed 4x12, the V30 cab with a steeper top).
+pub const OPEN: usize = 4;
+
+/// The Orange 2x12 V30, added in 1.2 after the others (3 stays the user's IR, so saved settings keep theirs).
+pub const V30_212: usize = 5;
 
 /// Builds the IR set for a cab (the user IR falls back to model 0 when there is none).
 pub fn build_cab(fs: f64, setup: &CabSetup, user: Option<(&[f32], u32)>) -> PreparedIr {
@@ -951,7 +1040,7 @@ mod tests {
 
     #[test]
     fn builtin_cabs_are_stereo_and_sane() {
-        for model in [0u8, 1, 2, 4] {
+        for model in [0u8, 1, 2, 4, 5] {
             for pos in [0.0f32, 0.3, 1.0] {
                 for kind in 0..5 {
                     let mut s = CabSetup { model, ..Default::default() };
@@ -970,8 +1059,9 @@ mod tests {
 
     #[test]
     fn mics_do_what_mics_do() {
+        // (the V30: one recording per speaker, the mic's place, distance and angle all added as filters)
         let solo = |f: &dyn Fn(&mut Mic)| {
-            let mut s = CabSetup { model: 4, two: false, blend: 0.0, ..Default::default() };
+            let mut s = CabSetup { model: 0, two: false, blend: 0.0, ..Default::default() };
             s.mic[0] = Mic { kind: M57, pos: 0.3, cm: 5.5, angle: 0.0 };
             f(&mut s.mic[0]);
             builtin_cab(48000.0, &s)[0].clone()
@@ -992,6 +1082,29 @@ mod tests {
         assert!(off.0 < seam.0 - 3.0, "off axis tames the top");
         assert!(back.0 < seam.0 - 0.8, "pulled back is smoother");
         assert!(close.1 > back.1 + 3.0, "closer has more bass");
+    }
+
+    #[test]
+    fn placed_recordings_follow_the_mic() {
+        // the open 4x12 and the 2x12 have a recording at each place on the cone, and one from further back
+        for model in [OPEN as u8, 1, V30_212 as u8] {
+            let solo = |f: &dyn Fn(&mut Mic)| {
+                let mut s = CabSetup { model, two: false, blend: 0.0, ..Default::default() };
+                s.mic[0] = Mic { kind: M57, pos: 0.3, cm: 2.0, angle: 0.0 };
+                f(&mut s.mic[0]);
+                builtin_cab(48000.0, &s)[0].clone()
+            };
+            let tilt = |h: &[f32]| (band(h, 2500.0, 6000.0) - band(h, 400.0, 1200.0), band(h, 80.0, 160.0) - band(h, 400.0, 1200.0));
+            let cap = tilt(&solo(&|m| m.pos = 0.0));
+            let mid = tilt(&solo(&|m| m.pos = 0.67));
+            let cone = tilt(&solo(&|m| m.pos = 1.0));
+            let back = tilt(&solo(&|m| m.cm = 100.0));
+            let off = tilt(&solo(&|m| m.angle = 45.0));
+            println!("model {model}: cap {cap:.1?} mid {mid:.1?} cone {cone:.1?} | 1 m {back:.1?} | 45 deg {off:.1?}");
+            assert!(cap.0 > mid.0 && mid.0 > cone.0 + 1.5 && cap.0 > cone.0 + 4.0, "model {model}: the cap is brightest, the edge darkest");
+            assert!(back.1 < cap.1 - 2.0, "model {model}: further back has less bass");
+            assert!(off.0 < cap.0 - 2.0, "model {model}: off axis tames the top");
+        }
     }
 
     #[test]

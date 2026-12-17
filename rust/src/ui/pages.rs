@@ -348,7 +348,7 @@ fn header(app: &mut App, p: &mut Painter, w: f32) {
             } else if app.params.channel.value() == spec::ACOUSTIC {
                 "MIC ONLY".to_string()
             } else {
-                spec::CAB_MODELS[app.params.cab_model.value().clamp(0, 4) as usize].to_string()
+                spec::CAB_MODELS[app.params.cab_model.value().clamp(0, 5) as usize].to_string()
             };
             // an electric amp with no speaker is easy to miss and hard to listen to
             let warn = i == 2 && !app.params.cab_on.value() && app.params.channel.value() != spec::ACOUSTIC;
@@ -1306,14 +1306,15 @@ struct CabArt {
     spk: &'static [(f32, f32)],
 }
 const SPK_412: &[(f32, f32)] = &[(968.0, 403.0), (363.0, 403.0), (965.0, 941.0), (363.0, 941.0)];
-/// 4x12 V30, 2x12 Alnico, 1x12 Open, USER IR and 4x12 Closed (shown as the 4x12). The first speaker is the top right one where
-/// there are two columns, as in the concept.
-const CAB_ART: [CabArt; 5] = [
+/// 4x12 V30, 2x12 Alnico, 1x12 Open, USER IR (shown as the 4x12), 4x12 Open and 2x12 V30. The first speaker is the top
+/// right one where there are two columns, as in the concept.
+const CAB_ART: [CabArt; 6] = [
     CabArt { img: "cab_412.png", spk: SPK_412 },
     CabArt { img: "cab_212.png", spk: &[(967.0, 403.0), (364.0, 403.0)] },
     CabArt { img: "cab_112.png", spk: &[(358.0, 391.0)] },
     CabArt { img: "cab_412.png", spk: SPK_412 },
     CabArt { img: "cab_412_closed.png", spk: SPK_412 },
+    CabArt { img: "cab_212.png", spk: &[(967.0, 403.0), (364.0, 403.0)] },
 ];
 /// Cone radius in those pixels, and the 4x12's width (which sets the scale).
 const CAB_SPK_R: f32 = 181.6;
@@ -1341,7 +1342,7 @@ fn cab_layout(app: &App, r: Rect) -> CabLayout {
     let total = w + gap + pw;
     let (x0, y0) = (r.x + (r.w - total) / 2.0, r.y + 96.0);
     let slot = Rect::new(x0, y0, w, h);
-    let art = &CAB_ART[app.params.cab_model.value().clamp(0, 4) as usize];
+    let art = &CAB_ART[app.params.cab_model.value().clamp(0, 5) as usize];
     let k = w / CAB_412_W;
     let (aw, ah) = app.tex_size(art.img);
     let (bw, bh) = (aw * k, ah * k);
@@ -1460,7 +1461,7 @@ fn draw_mic(app: &App, op: &mut Painter, l: &CabLayout, m: &MicView) {
 fn cab_page(app: &mut App, p: &mut Painter, r: Rect) {
     let l = cab_layout(app, r);
     let (bx, panel) = (l.bx, l.panel);
-    let model = app.params.cab_model.value().clamp(0, 4) as u64;
+    let model = app.params.cab_model.value().clamp(0, 5) as u64;
     p.grad(r, 0.0, IRON_TOP, IRON_LOW);
     p.text(Font::Semibold, 15.0, "CABINET", 30.0, r.y + 20.0, rgb(246, 236, 216));
     p.text(Font::Regular, 9.0, "Drag a mic from the dust cap out to the cone, or click a speaker to move the selected mic to it", 33.0, r.y + 52.0, rgba(226, 212, 190, 160));
@@ -1552,10 +1553,12 @@ fn cab_page(app: &mut App, p: &mut Painter, r: Rect) {
     switch(app, p, Rect::new(panel.right() - 104.0, panel.y + 16.0, 84.0, 28.0), "CAB ON", Hit::CabOn, cab_on, rgb(255, 160, 60));
     let model = app.params.cab_model.value();
     let cell = |k: usize, y: f32, h: f32| Rect::new(panel.x + 20.0 + (k % 3) as f32 * 115.0, panel.y + y + (k / 3) as f32 * (h + 6.0), 110.0, h);
-    for (k, i) in [0u8, 4, 1, 2, 3].into_iter().enumerate() {
+    for (k, i) in [0u8, 4, 1, 2, 5].into_iter().enumerate() {
         button(app, p, cell(k, 70.0, 28.0), spec::CAB_MODELS[i as usize], Hit::CabModel(i), model == i as i32, 8.5);
     }
-    button(app, p, cell(5, 70.0, 28.0), "LOAD IR…", Hit::LoadIr, false, 8.5);
+    // the user's own IR: LOAD IR… until one is loaded, then USER IR to switch to it (and, once on it, to load another)
+    let loaded = app.shared.user_ir.lock().unwrap().is_some();
+    button(app, p, cell(5, 70.0, 28.0), if loaded { "USER IR" } else { "LOAD IR…" }, Hit::LoadIr, loaded && model == 3, 8.5);
     let ir_name = app
         .shared
         .user_ir

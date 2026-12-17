@@ -14,7 +14,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         // presets leave the global input/gate/output alone (as in the app); overrides may still set them
         state.retain(|k, _| !k.starts_with("global."));
         for kv in &args[3..] {
-            // ir=<file.wav> is the user IR for cab.MODEL=3
+            // ir=<file.wav> is the user IR for cab.MODEL=3 (USER IR)
             if let Some(p) = kv.strip_prefix("ir=") {
                 ir_path = Some(p.to_string());
                 continue;

@@ -1151,6 +1151,12 @@ impl App {
                     self.changed();
                 }
             }
+            // with an IR loaded and another cab on, it goes back to the IR; on it, it loads another
+            Hit::LoadIr if self.shared.user_ir.lock().unwrap().is_some() && p.cab_model.value() != 3 => {
+                self.hear_cab();
+                self.set_int(&p.cab_model, 3);
+                self.changed();
+            }
             Hit::LoadIr => self.pick_file(Pick::Ir, "Load a cabinet impulse response", "Impulse responses"),
             Hit::Mic(t) => {
                 self.hear_cab();

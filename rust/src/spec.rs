@@ -276,7 +276,7 @@ pub const CAB_KNOBS: [ParamSpec; cab::COUNT] = [
 ];
 
 /// In the order they were added: saved settings hold the index.
-pub const CAB_MODELS: [&str; 5] = ["4x12 V30", "2x12 ALNICO", "1x12 OPEN", "USER IR", "4x12 CLOSED"];
+pub const CAB_MODELS: [&str; 6] = ["4x12 V30", "2x12 ALNICO", "1x12 OPEN", "USER IR", "4x12 OPEN", "2x12 V30"];
 
 // ------------------------------------------------------------------ graphic EQ (after the cab)
 
