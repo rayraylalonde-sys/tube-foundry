@@ -37,7 +37,7 @@ cd rust
 cargo build --release
 ```
 
-The standalone is `rust/target/release/jwala` (the source still uses Jwala's crate names) and the plugin is `rust/target/release/libjwala_plugin.so`.
+The standalone app and the plugin (`libjwala_plugin.so`, the source still uses Jwala's crate names) end up in `rust/target/release/`.
 
 `tools/foundry_art.py` repaints Jwala's amp, pedal and cabinet art with Tube Foundry's nameplates, and `tools/mics.py` renders the microphones and stands in Blender. The finished images are committed in `assets/`, so you don't need either to build.
 
