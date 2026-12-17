@@ -284,12 +284,14 @@ impl Stage {
 /// The GAIN pot between the first two stages.
 const GAIN_POT: f64 = 500e3;
 /// The resistor in series with it.
-const GAIN_SERIES: f64 = 470e3;
+const GAIN_SERIES: f64 = 0.0;
+/// The pot's taper: the wiper's share of the track is the knob's turn to this power.
+const TAPER: f64 = 2.46;
 
-/// GAIN knob (0..1) -> the turn of the original pot. The original is flat out by 3; this spreads the part of its
-/// travel where something happens over the whole knob.
+/// GAIN knob (0..1) -> the turn of the original pot: the same, so that the numbers on the knob are the real amp's (matched
+/// to a capture of a real one at 5, where it is already fully saturated, as the original is from about 3).
 fn turn(knob: f64) -> f64 {
-    0.05 + 0.40 * knob.clamp(0.0, 1.0).powf(1.6)
+    knob.clamp(0.0, 1.0)
 }
 
 pub struct HiGain {
@@ -308,15 +310,16 @@ impl HiGain {
         let circuits = [
             // input stage: the guitar straight into the grid through a 68k stopper
             Circuit { vb: 360.0, rp: 220e3, rk: 1.8e3, ck: 0.47e-6, ro: 10e3, cc: 0.0, rs: 0.0, rg: 1e6, rgs: 68e3, cm: 130e-12, plate_lp: 0.0 },
-            // second stage, behind the GAIN pot (`set` replaces rs and rg)
-            Circuit { vb: 350.0, rp: 100e3, rk: 1.8e3, ck: 0.47e-6, ro: 49e3, cc: 22e-9, rs: GAIN_SERIES, rg: GAIN_POT, rgs: 0.0, cm: 120e-12, plate_lp: 0.0 },
+            // second stage, behind the GAIN pot (`set` replaces rs and rg); a small coupling cap keeps the lows out of the
+            // clipping, as on the real amp (matched to a capture of one)
+            Circuit { vb: 350.0, rp: 100e3, rk: 1.8e3, ck: 0.47e-6, ro: 49e3, cc: 1e-9, rs: GAIN_SERIES, rg: GAIN_POT, rgs: 0.0, cm: 120e-12, plate_lp: 0.0 },
             // cold clipper: a 39k unbypassed cathode puts it near cutoff, so it clips one side early
             Circuit { vb: 350.0, rp: 100e3, rk: 39e3, ck: 0.0, ro: 40e3, cc: 22e-9, rs: 470e3, rg: 1e6, rgs: 0.0, cm: 20e-12, plate_lp: 2000.0 },
-            // fourth stage, behind a 220k grid stopper
-            Circuit { vb: 360.0, rp: 220e3, rk: 1.8e3, ck: 0.47e-6, ro: 98e3, cc: 22e-9, rs: 330e3, rg: 150e3, rgs: 100e3, cm: 130e-12, plate_lp: 7000.0 },
+            // fourth stage, behind a 47k grid stopper and a small coupling cap
+            Circuit { vb: 360.0, rp: 220e3, rk: 1.8e3, ck: 0.47e-6, ro: 98e3, cc: 3.3e-9, rs: 330e3, rg: 150e3, rgs: 47e3, cm: 130e-12, plate_lp: 7000.0 },
             // last stage, padded down so it adds its own clipping on top instead of flattening everything;
             // its grid stopper and Miller capacitance round off the edges the fourth stage hands it
-            Circuit { vb: 378.0, rp: 220e3, rk: 2.2e3, ck: 22e-6, ro: 1e3, cc: 22e-9, rs: 470e3, rg: 15e3, rgs: 220e3, cm: 130e-12, plate_lp: 0.0 },
+            Circuit { vb: 378.0, rp: 220e3, rk: 2.2e3, ck: 22e-6, ro: 1e3, cc: 22e-9, rs: 470e3, rg: 15e3, rgs: 68e3, cm: 130e-12, plate_lp: 0.0 },
         ];
         let mut dc = OnePole::default();
         dc.set_low_pass(fs, 10.0);
@@ -347,7 +350,7 @@ impl HiGain {
         }
         if (self.gain - prev).abs() > 1e-7 {
             // audio-taper pot: the wiper's share of the track
-            let w = turn(self.gain).powf(2.2).max(0.0008);
+            let w = turn(self.gain).powf(TAPER).max(0.0008);
             self.stages[1].set_input(GAIN_SERIES + (1.0 - w) * GAIN_POT, w * GAIN_POT);
         }
     }

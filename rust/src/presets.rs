@@ -9,7 +9,7 @@ pub type State = HashMap<String, f32>;
 /// Factory presets: partial states; unspecified values use defaults, effects off.
 pub const FACTORY: [(&str, &str); 20] = [
     ("Init", "amp.CHANNEL=5 amp.GAIN=0.5 amp.BASS=0.5 amp.MIDDLE=0.5 amp.TREBLE=0.5 amp.PRESENCE=0.5 amp.MASTER=0.5"),
-    ("Blackiron Clean", "amp.CHANNEL=6 amp.GAIN=0.3 amp.BASS=0.55 amp.MIDDLE=0.6 amp.TREBLE=0.5 amp.PRESENCE=0.4 amp.MASTER=0.8"),
+    ("Blackiron Clean", "amp.CHANNEL=6 amp.GAIN=0.15 amp.BASS=0.55 amp.MIDDLE=0.6 amp.TREBLE=0.5 amp.PRESENCE=0.4 amp.MASTER=0.8"),
     ("Blackiron Crunch", "amp.CHANNEL=5 amp.GAIN=0.65 amp.BASS=0.5 amp.MIDDLE=0.65 amp.TREBLE=0.5 amp.PRESENCE=0.45 amp.MASTER=0.6"),
     ("Blackiron Cranked", "amp.CHANNEL=5 amp.GAIN=0.5 amp.BASS=0.45 amp.MIDDLE=0.65 amp.TREBLE=0.5 amp.PRESENCE=0.4 amp.MASTER=0.8"),
     ("Blackiron Lead", "amp.CHANNEL=5 amp.GAIN=0.9 amp.BASS=0.45 amp.MIDDLE=0.7 amp.TREBLE=0.45 amp.PRESENCE=0.4 amp.MASTER=0.6 od.ON=1 od.DRIVE=0 od.LEVEL=0.7 od.TONE=0.5"),

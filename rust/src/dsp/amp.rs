@@ -52,11 +52,15 @@ pub struct AmpEngine {
     k_top: Biquad,
     k_hp: Biquad,
     k_pa: PowerAmp,
+    /// The BLACKIRON's voicing after its power amp, matched to captures of a real JCM800 2203 (see `k800_voice`).
+    k_voice: [Biquad; 2],
     myna: Myna,
     m_tone: ToneStack,
     m_top: Biquad,
     m_hp: Biquad,
     m_pa: PowerAmp,
+    /// The MOLTEN's OVERDRIVE voicing after its power amp, matched to a capture of a real SLO-100 (see `myna_voice`).
+    m_voice: [Biquad; 3],
     /// Smoothed: input level, the level into the power amp, and the output ramped down while STANDBY is on.
     s_gain: f64,
     s_master: f64,
@@ -81,11 +85,13 @@ impl AmpEngine {
             k_top: top,
             k_hp: power_hp(fs8),
             k_pa: PowerAmp::with_voicing(fs8, power_amp::EL34),
+            k_voice: k800_voice(fs8),
             myna: Myna::new(fs8),
             m_tone: ToneStack::with_parts(fs8, ToneStack::SLO),
             m_top: top,
             m_hp: power_hp(fs8),
             m_pa: PowerAmp::new(fs8),
+            m_voice: myna_voice(fs8),
             s_gain: 0.0,
             s_master: 0.0,
             operate: 1.0,
@@ -131,10 +137,12 @@ impl AmpEngine {
             if head == spec::HEAD_MYNA {
                 self.myna.reset();
                 self.m_pa.reset();
+                self.m_voice.iter_mut().for_each(|b| b.reset());
                 self.m_hp.reset();
             } else {
                 self.k800.reset();
                 self.k_pa.reset();
+                self.k_voice.iter_mut().for_each(|b| b.reset());
                 self.k_hp.reset();
             }
         }
@@ -180,11 +188,13 @@ impl AmpEngine {
                     *w = if head == spec::HEAD_MYNA {
                         let t = self.myna.process(*w, overdrive, p.myna_crunch) * self.m_pa.rail();
                         let t = self.m_top.process(self.m_tone.process(t)) * MYNA_TONE_MAKEUP;
-                        self.m_pa.process(self.m_hp.process(t) * self.s_master)
+                        let t = self.m_pa.process(self.m_hp.process(t) * self.s_master);
+                        if overdrive { self.m_voice.iter_mut().fold(t, |t, b| b.process(t)) * VOICE_TRIM.0 } else { t }
                     } else {
                         let t = self.k800.process(*w) * self.k_pa.rail();
                         let t = self.k_top.process(self.k_tone.process(t)) * K800_TONE_MAKEUP;
-                        self.k_pa.process(self.k_hp.process(t) * self.s_master)
+                        let t = self.k_pa.process(self.k_hp.process(t) * self.s_master);
+                        self.k_voice.iter_mut().fold(t, |t, b| b.process(t)) * VOICE_TRIM.1
                     };
                 }
                 *o = self.x2.down(pair[0], pair[1]) * self.operate;
@@ -192,4 +202,28 @@ impl AmpEngine {
             *s = self.os.down(&ob) as f32;
         }
     }
+}
+
+/// What the MOLTEN's OVERDRIVE and the BLACKIRON give back for the extra gain the real amps' captures showed (about
+/// -3.5 dB and -4.4 dB), so that saved sounds come out at the levels they had.
+const VOICE_TRIM: (f64, f64) = (0.668, 0.603);
+
+/// The MOLTEN's OVERDRIVE voicing: what the circuit model of its preamp and power amp still missed, measured against a
+/// capture of a real SLO-100's overdrive channel (gain 5, bass 6, middle 3, treble 6, presence 6, depth 5): fuller lows,
+/// less low-mid mud and more upper mids and treble.
+fn myna_voice(fs: f64) -> [Biquad; 3] {
+    let mut b = [Biquad::default(), Biquad::default(), Biquad::default()];
+    b[0].low_shelf(fs, 110.0, 4.5);
+    b[1].peak(fs, 250.0, 0.8, -3.0);
+    b[2].high_shelf(fs, 900.0, 2.5);
+    b
+}
+
+/// The BLACKIRON's voicing after its power amp: what the circuit model still missed, measured against six captures of a
+/// real JCM800 2203 from the edge of breakup to flat out: less low end and a little more upper mids.
+fn k800_voice(fs: f64) -> [Biquad; 2] {
+    let mut b = [Biquad::default(), Biquad::default()];
+    b[0].low_shelf(fs, 150.0, -8.0);
+    b[1].peak(fs, 1500.0, 0.7, 2.0);
+    b
 }
