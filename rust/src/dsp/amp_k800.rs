@@ -4,14 +4,16 @@
 //!
 //! Signal path, as in the original circuit:
 //! - HIGH input: the guitar through a 68k grid stopper into the first 12AX7 stage (100k plate,
-//!   2.7k cathode with a 0.68 uF bypass: full gain in the mids and treble, less in the bass).
+//!   2.7k cathode with a small bypass cap: full gain in the upper mids and treble, less below).
 //!   LOW input: the same stage behind two 68k resistors, so half the signal (-6 dB).
-//! - 22 nF coupling, a 470k resistor with a 470 pF "treble peaker" across it, then the 1M
+//! - A small coupling cap, a 470k resistor with a 470 pF "treble peaker" across it, then the 1M
 //!   audio-taper PREAMP pot with a 1 nF bright cap from its top to the wiper. The bright cap
 //!   matters at low PREAMP settings (a big treble lift) and fades out as the pot comes up.
+//!   (The coupling caps and the first bypass cap are smaller than the original's: matched to captures of a real 2203,
+//!   whose lows are much tighter going into the clipping than those values give here.)
 //! - The cold clipper: a 12AX7 stage with an unbypassed 10k cathode. It idles near cutoff, so it
 //!   clips one side early: this is where the amp's crunch and its 2nd harmonic come from.
-//! - 22 nF coupling, 470k / 470k divider, then the third stage (100k plate, 820R cathode with
+//! - A small coupling cap, 470k / 470k divider, then the third stage (100k plate, 820R cathode with
 //!   0.68 uF): it adds gain and its own, more symmetric clipping on top.
 //! - DC-coupled into a cathode follower that drives the tone stack. The follower cuts off when
 //!   the plate before it swings down further than its idle current can follow into the tone
@@ -33,21 +35,20 @@ const OUT_SCALE: f64 = 1.0 / 150.0;
 /// and the bright cap across the top of the pot.
 const POT: f64 = 1e6;
 const RS: f64 = 470e3;
-const C_PEAKER: f64 = 220e-12;
-/// (The original's 1 nF cap here is what makes low PREAMP settings thin and fizzy: it lets mostly treble into the
-/// clipping stages. 100 pF is the usual cure.)
-const C_BRIGHT: f64 = 100e-12;
+const C_PEAKER: f64 = 470e-12;
+/// (The original's 1 nF cap: it makes low PREAMP settings bright and edgy, as captures of a real 2203 are.)
+const C_BRIGHT: f64 = 1e-9;
 
 /// Cathode follower: how far the plate before it can fall (volts) before the follower cuts off
 /// (its idle current into the tone stack's load), and how far it can rise before it meets the supply.
 const CF_DOWN: f64 = 105.0;
 const CF_UP: f64 = 125.0;
 
-/// PREAMP knob (0..1) -> the turn of the original pot. The original is done distorting by a third of its
-/// travel; this spreads that third over the whole knob: clean at 1-2, fuller at 3-4, the edge of breakup
-/// at 5-6, overdriven at 7-8 and heavy at 9-10.
+/// PREAMP knob (0..1) -> the turn of the original pot: the same, so that the numbers on the knob are the real amp's,
+/// matched to captures of a real 2203: the edge of breakup around 3-4, classic crunch around 5, heavy around 7 and
+/// flat out at 10.
 fn turn(knob: f64) -> f64 {
-    0.10 + 0.46 * knob.clamp(0.0, 1.0).powf(1.7)
+    knob.clamp(0.0, 1.0)
 }
 
 /// Smooth limit of `x` to `lim`, sharpness `p` (higher = harder knee).
@@ -79,11 +80,11 @@ impl K800 {
         let st = |c: Circuit| Stage::new(fs, c);
         let stages = [
             // first stage: the guitar straight into the grid through the 68k stopper, 1M to ground
-            st(Circuit { vb: 300.0, rp: 100e3, rk: 2.7e3, ck: 0.68e-6, ro: 10e3, cc: 0.0, rs: 0.0, rg: 1e6, rgs: 68e3, cm: 110e-12, plate_lp: 0.0 }),
+            st(Circuit { vb: 300.0, rp: 100e3, rk: 2.7e3, ck: 0.15e-6, ro: 10e3, cc: 0.0, rs: 0.0, rg: 1e6, rgs: 68e3, cm: 110e-12, plate_lp: 0.0 }),
             // cold clipper, behind the 470k and the PREAMP pot (`set` replaces rs and rg)
-            st(Circuit { vb: 300.0, rp: 100e3, rk: 10e3, ck: 0.0, ro: 38e3, cc: 22e-9, rs: RS, rg: POT, rgs: 0.0, cm: 20e-12, plate_lp: 0.0 }),
+            st(Circuit { vb: 300.0, rp: 100e3, rk: 10e3, ck: 0.0, ro: 38e3, cc: 2.2e-9, rs: RS, rg: POT, rgs: 0.0, cm: 20e-12, plate_lp: 0.0 }),
             // third stage, behind the 470k / 470k divider; its plate drives the cathode follower
-            st(Circuit { vb: 310.0, rp: 100e3, rk: 820.0, ck: 0.68e-6, ro: 91e3, cc: 22e-9, rs: 470e3, rg: 330e3, rgs: 0.0, cm: 110e-12, plate_lp: 7500.0 }),
+            st(Circuit { vb: 310.0, rp: 100e3, rk: 820.0, ck: 0.68e-6, ro: 91e3, cc: 2.2e-9, rs: 470e3, rg: 330e3, rgs: 0.0, cm: 110e-12, plate_lp: 7500.0 }),
         ];
         let mut dc = OnePole::default();
         dc.set_low_pass(fs, 10.0);
@@ -195,7 +196,8 @@ mod tests {
         };
         let (low, high) = (tilt(0.25), tilt(1.0));
         println!("3 kHz over 200 Hz: {low:.1} dB at PREAMP 2.5, {high:.1} dB at 10");
-        assert!(low > high + 1.0 && low < high + 3.0, "a lift, not a fizz");
+        // the original's 1 nF cap: a big lift low down, as on captures of a real one
+        assert!(low > high + 6.0 && low < high + 20.0);
     }
 
     #[test]
@@ -250,8 +252,7 @@ mod tests {
         assert!(h2 > -30.0, "a 2203-style preamp keeps a clear 2nd harmonic at crunch settings");
     }
 
-    /// PREAMP builds up over its whole travel: clean at 2, the edge of breakup at 5, overdriven at 8, heavy at 10, and
-    /// still moving at every step.
+    /// PREAMP builds up as the real one does: clean at 1, breaking up by 2-3, crunch at 5, and still building to 10.
     #[test]
     fn preamp_builds_up_over_the_whole_knob() {
         let thd = |g: f64| {
@@ -273,8 +274,8 @@ mod tests {
         };
         let t: Vec<f64> = (1..=10).map(|i| thd(i as f64 / 10.0)).collect();
         println!("distortion at PREAMP 1..10: {}", t.iter().map(|v| format!("{:.0}%", v * 100.0)).collect::<Vec<_>>().join(" "));
-        assert!(t[1] < 0.04 && (0.05..0.16).contains(&t[4]) && t[7] > 1.5 * t[4] && t[9] > 0.22);
-        assert!(t[2..].windows(2).all(|w| w[1] > 1.05 * w[0]), "a dead spot on the knob");
+        assert!(t[0] < 0.04 && (0.2..0.4).contains(&t[4]) && t[9] > 0.35);
+        assert!(t.windows(2).all(|w| w[1] > w[0]), "a dead spot on the knob");
     }
 
     #[test]
