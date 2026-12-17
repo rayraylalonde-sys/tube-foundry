@@ -94,8 +94,8 @@ impl Default for TubeParams {
             myna_crunch: BoolParam::new("Myna Crunch", false),
             myna_od_bright: BoolParam::new("Myna OD Bright", false),
             cab_on: BoolParam::new("Cab On", true),
-            cab_model: IntParam::new("Cab Model", 0, IntRange::Linear { min: 0, max: 4 })
-                .with_value_to_string(Arc::new(|v| spec::CAB_MODELS[v.clamp(0, 4) as usize].to_string())),
+            cab_model: IntParam::new("Cab Model", 0, IntRange::Linear { min: 0, max: 5 })
+                .with_value_to_string(Arc::new(|v| spec::CAB_MODELS[v.clamp(0, 5) as usize].to_string())),
             cab_speaker: [("Cab Mic 1 Speaker", 1), ("Cab Mic 2 Speaker", 0)]
                 .map(|(n, d)| IntParam::new(n, d, IntRange::Linear { min: 0, max: 3 }).with_value_to_string(Arc::new(|v| (v + 1).to_string()))),
             mic1: IntParam::new("Cab Mic 1", spec::MIC1_DEFAULT, IntRange::Linear { min: 0, max: 4 })
