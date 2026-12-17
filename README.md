@@ -14,7 +14,8 @@ Tube Foundry started from Jwala 0.8.0 (commit `614bd0b`). That history is kept i
 
 - **Amps:** **MOLTEN** (modern high gain), **BLACKIRON** (classic crunch) and **FLUX** (turns an electric guitar into a miked acoustic).
 - **Pedals:** compressor, overdrive, octave, wah and more, and **effects:** doubler, chorus, phaser, delay and reverb.
-- **Cabinets:** 4x12, 2x12 and 1x12, or your own impulse response, with two mics you place on the speakers.
+- **Cabinets:** five real speaker cabinets, recorded: 4x12 V30, 4x12 OPEN, 2x12 ALNICO, 2x12 V30 and 1x12 OPEN, with two mics you place on the speakers. Or load your own impulse response with **LOAD IR…**.
+  - **More free IRs:** [Tone3000](https://www.tone3000.com/) has hundreds of cabinet IRs that players upload for free. Download any `.wav` IR there and load it with **LOAD IR…** on the cabinet page.
 - **9-band graphic EQ** and a **chromatic tuner**.
 - **INPUT** sets the level going into the rig, **GATE** the noise gate, **OUTPUT** the level coming out.
 - **Recorder (standalone only):** eight tracks. Every take keeps its amp and effects, so you can change the sound after you play. Slide, trim, loop, cut, copy and paste takes, snap them to the beat and undo any of it. **MIX** makes one stereo WAV or MP3.
@@ -49,7 +50,8 @@ Tube Foundry is free software: you can redistribute it and/or modify it under th
 - **Artwork** in `assets/`: [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). Most of it is Jwala's, repainted by Ray-Ray Lalonde with new nameplates; the microphones and stands were rendered in Blender for Tube Foundry.
 - **Fonts:** Selawik, Arimo and DejaVu Sans (in the app), and Oswald, Alfa Slab One, Russo One and Lobster (in the artwork), all under the SIL Open Font License or similar free licenses; see `assets/fonts/`.
 - **MP3 export** uses LAME (LGPL), built in from its source.
+- **Cabinet IRs** in `assets/ir/`: free public recordings shared on [Tone3000](https://www.tone3000.com/), credited in [assets/ir/SOURCE.md](assets/ir/SOURCE.md). They keep their creators' own terms and are not covered by the GPL.
 
 ## Trademarks
 
-Soldano, Marshall, Orange, EVH, Fender and every other real amplifier, guitar or company named in this project or in the app are trademarks of their respective owners. They are named only to identify the amps whose sound and circuits were studied; Tube Foundry's heads have their own names, artwork and panels. Tube Foundry is not affiliated with, sponsored by or endorsed by any of these companies, nor by the Jwala project.
+Soldano, Marshall, Orange, EVH, Fender, Mesa/Boogie, Hiwatt, Vox, Celestion and every other real amplifier, guitar or company named in this project or in the app are trademarks of their respective owners. They are named only to identify the amps whose sound and circuits were studied; Tube Foundry's heads have their own names, artwork and panels. Tube Foundry is not affiliated with, sponsored by or endorsed by any of these companies, nor by the Jwala project.
