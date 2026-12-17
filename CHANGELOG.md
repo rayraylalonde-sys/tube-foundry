@@ -1,6 +1,45 @@
 # Changelog
 
-All notable changes to Jwala are recorded here, newest first.
+All notable changes are recorded here, newest first. Tube Foundry is a fork of Jwala 0.8.0; Jwala's own history is
+below the Tube Foundry releases.
+
+## Tube Foundry [1.4.0] - 2026-12-17
+
+### Changed
+- **MOLTEN and BLACKIRON tuned against captures of the real amps** (a Soldano SLO-100 on its overdrive channel, and six
+  captures of a Marshall JCM800 2203), played with the same guitar. The captures were only used as references, offline.
+  - MOLTEN's OVERDRIVE GAIN turns like the real pot: at 5 it saturates where the real amp does. Its tone is within about
+    1 dB of the capture at the same settings.
+  - BLACKIRON's PREAMP turns like the real pot: about 3.5 is the edge of breakup, 5 crunch, 7 heavy and 10 flat out. It has
+    the real amp's 1 nF bright cap, and its tone is within 1.5 to 2 dB of five of the six captures.
+  - Saved sounds keep their loudness. **Blackiron Clean**'s PREAMP is now 1.5, so it stays clean.
+
+## Tube Foundry [1.3.0] - 2026-12-17
+
+### Changed
+- **Every built-in cabinet is a real recording:** 4x12 V30 (Mesa Oversized), 4x12 OPEN (Hiwatt Maxwatt, replacing
+  4x12 CLOSED), 2x12 ALNICO (Vox Alnico Blue), 2x12 V30 (Orange, on the button that was USER IR) and 1x12 OPEN (Marshall
+  ST20C, G12M-65). The mic, its place on the cone and its distance still change the sound. **LOAD IR…** loads your own.
+- **Credits:** the README names the cabinets and links to Tone3000 for more free IRs.
+
+## Tube Foundry [1.2.0] - 2026-12-17
+
+### Added
+- **Eight-track recorder** (was four).
+- **Linux installers:** .deb packages for the app and the plugin, a Flatpak, and the zip with `install.sh`.
+
+### Changed
+- **INPUT** is a plain input level and **OUTPUT** a plain output level.
+- A bigger **HEAD** menu, and FLUX says plainly that it skips the cabinet.
+- The README credits Jwala and gvrocksnow, and names Ray-Ray Lalonde and artificialroots.com.
+
+## Tube Foundry [1.1.0] - 2026-12-17
+
+### Changed
+- Jwala 0.8.0 becomes Tube Foundry, with its own name, artwork and amp nameplates (BLACKIRON, MOLTEN, FLUX).
+
+---
+
 
 ## [0.8.0] - 2026-12-14
 
