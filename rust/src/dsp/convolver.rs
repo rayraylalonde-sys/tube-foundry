@@ -595,14 +595,42 @@ fn breakup_modes(fs: f64, model: usize, speaker: usize, jitter: f64) -> Vec<Mode
 }
 
 /// The filters for one mic on one speaker.
-fn mic_filters(fs: f64, model: usize, speaker: usize, mic: &Mic, steep: bool) -> Vec<Biquad> {
+/// Real recordings of a Mesa Oversized 4x12 with Vintage 30s, one per speaker, for the 4x12 V30 cab (see
+/// `assets/ir/SOURCE.md`). Their speaker, cabinet and close mic are in the recording; the mic choice and placement are
+/// layered on top.
+const V30_IRS: [&[u8]; 2] = [include_bytes!("../../../assets/ir/mesa_os_v30_a.wav"), include_bytes!("../../../assets/ir/mesa_os_v30_b.wav")];
+
+/// One speaker of the real V30 cab at `fs`.
+fn v30_ir(fs: f64, speaker: usize) -> Vec<f64> {
+    let mut r = hound::WavReader::new(std::io::Cursor::new(V30_IRS[speaker % 2])).expect("built-in IR");
+    let spec = r.spec();
+    let ch = spec.channels.max(1) as usize;
+    let x: Vec<f32> = match spec.sample_format {
+        hound::SampleFormat::Float => r.samples::<f32>().map(|v| v.unwrap_or(0.0)).collect(),
+        hound::SampleFormat::Int => {
+            let scale = 1.0 / (1i64 << (spec.bits_per_sample - 1)) as f32;
+            r.samples::<i32>().map(|v| v.unwrap_or(0) as f32 * scale).collect()
+        }
+    };
+    let x: Vec<f32> = x.chunks(ch).map(|f| f[0]).collect();
+    resample(&x, spec.sample_rate, fs as u32).into_iter().map(|v| v as f64).collect()
+}
+
+/// `a` convolved with `b`, the first `len` samples.
+fn convolve(a: &[f64], b: &[f64], len: usize) -> Vec<f64> {
+    (0..len).map(|n| (n.saturating_sub(b.len() - 1)..a.len().min(n + 1)).map(|k| a[k] * b[n - k]).sum()).collect()
+}
+
+/// The filters for one mic on one speaker. With `real`, only the mic's own colour and placement: the speaker and its
+/// cabinet come from a recording (`v30_ir`).
+fn mic_filters(fs: f64, model: usize, speaker: usize, mic: &Mic, steep: bool, real: bool) -> Vec<Biquad> {
     let pos = mic.pos.clamp(0.0, 1.0) as f64;
     // distance in units of 30 cm past the grille, and how much of it is beyond ordinary close miking
     let d = ((mic.cm as f64 - 1.0) / 30.0).max(0.0);
     let far = (d - 0.15).clamp(0.0, 2.0);
     let off = (mic.angle as f64 / 45.0).clamp(0.0, 1.5);
     let jitter = if model == 2 { 0.45 } else { 1.0 }; // the 1x12's "two speakers" are one speaker, two mics
-    let mut v: Vec<Biquad> = voicing(fs, model).to_vec();
+    let mut v: Vec<Biquad> = if real { Vec::new() } else { voicing(fs, model).to_vec() };
     let mut add = |set: &dyn Fn(&mut Biquad)| {
         let mut b = Biquad::default();
         set(&mut b);
@@ -615,12 +643,14 @@ fn mic_filters(fs: f64, model: usize, speaker: usize, mic: &Mic, steep: bool) ->
         add(&|b| b.peak(fs, 6780.0, 9.0, -11.9));
         add(&|b| b.peak(fs, 7626.0, 2.99, -14.8));
     }
-    // speaker-to-speaker variation in the low resonance and the midrange
-    let mut spk = Rng(0xA11C_E000 ^ (model as u64 * 31 + speaker as u64 * 7 + 3));
-    let (fr, gr) = (110.0 * (1.0 + 0.06 * jitter * spk.bi()), 1.0 * jitter * spk.bi());
-    let (fm, gm) = (700.0 + 700.0 * spk.next(), 1.5 * jitter * spk.bi());
-    add(&|b| b.peak(fs, fr, 2.0, gr));
-    add(&|b| b.peak(fs, fm, 1.5, gm));
+    // speaker-to-speaker variation in the low resonance and the midrange (a recording has its own)
+    if !real {
+        let mut spk = Rng(0xA11C_E000 ^ (model as u64 * 31 + speaker as u64 * 7 + 3));
+        let (fr, gr) = (110.0 * (1.0 + 0.06 * jitter * spk.bi()), 1.0 * jitter * spk.bi());
+        let (fm, gm) = (700.0 + 700.0 * spk.next(), 1.5 * jitter * spk.bi());
+        add(&|b| b.peak(fs, fr, 2.0, gr));
+        add(&|b| b.peak(fs, fm, 1.5, gm));
+    }
 
     // the mic's own response, and what its place on the cone does: cap = bright, cone = dark
     let place = |p: f64| (2.5 - 10.0 * p, (16000.0 - 9000.0 * p).min(0.45 * fs));
@@ -672,7 +702,7 @@ fn mic_filters(fs: f64, model: usize, speaker: usize, mic: &Mic, steep: bool) ->
     add(&|b| b.high_shelf(fs, 2800.0, -5.0 * off));
     add(&|b| b.peak(fs, 4500.0, 1.2, -2.0 * off));
     let scale = scale * (1.0 - 0.3 * far.min(1.0)) * (1.0 - 0.3 * off.min(1.0));
-    for m in breakup_modes(fs, model, speaker, jitter) {
+    for m in breakup_modes(fs, model, speaker, jitter).into_iter().filter(|_| !real) {
         let a = PI * (m.k * pos + m.ph);
         let f = (m.f * (1.0 + 0.025 * a.sin())).min(0.45 * fs);
         let g = scale * m.amp * (0.55 + 0.45 * a.cos());
@@ -807,8 +837,13 @@ fn builtin_cab(fs: f64, s: &CabSetup) -> [Vec<f32>; 2] {
     let (model, steep) = if s.model as usize == CLOSED { (0, true) } else { ((s.model as usize).min(2), false) };
     let len = (fs * BUILTIN_SECONDS) as usize;
     let n_spk = speakers(model).max(2); // (the 1x12's right channel is a second spot on its one speaker)
+    // the 4x12 V30 is a real cab, recorded
+    let real = s.model == 0;
     let one = |speaker: usize, m: &Mic| {
-        let h = min_phase_ir(fs, &mic_filters(fs, model, speaker, m, steep), len);
+        let h = min_phase_ir(fs, &mic_filters(fs, model, speaker, m, steep, real), len);
+        if real {
+            return convolve(&v30_ir(fs, speaker), &h, len).iter().map(|&v| v as f32).collect();
+        }
         let seed = 0xD1A0 + m.kind as u64 * 0x10 + (model as u64 * 0x1000 + speaker as u64 * 0x100);
         add_cabinet(fs, model, &h, seed, bleed(model, m.cm as f64))
     };
