@@ -24,8 +24,6 @@ pub struct Persisted {
 
 pub struct TubeParams {
     pub globals: Vec<FloatParam>,
-    /// `spec::GUITAR`
-    pub guitar: FloatParam,
     pub amp: Vec<FloatParam>,
     pub channel: IntParam,
     /// BRIGHT on the WREN, and on the KESTREL.
@@ -84,7 +82,6 @@ impl Default for TubeParams {
     fn default() -> Self {
         TubeParams {
             globals: spec::GLOBALS.iter().map(|p| knob("Global", p)).collect(),
-            guitar: knob("Global", &spec::GUITAR),
             amp: spec::AMP_KNOBS.iter().map(|p| knob("Amp", p)).collect(),
             channel: IntParam::new("Amp Channel", spec::K800_HIGH, IntRange::Linear { min: 0, max: spec::LAST_CHANNEL })
                 .with_value_to_string(Arc::new(|v| spec::CHANNELS[v.clamp(0, spec::LAST_CHANNEL) as usize].to_string())),
@@ -166,7 +163,6 @@ impl TubeParams {
         };
         let mut st = RigState {
             input: self.globals[0].value(),
-            guitar: self.guitar.value(),
             gate: self.globals[1].value(),
             output: self.globals[2].value(),
             amp: AmpState {
@@ -212,7 +208,6 @@ impl TubeParams {
         for (p, s) in self.globals.iter().zip(&spec::GLOBALS) {
             d.insert(format!("global.{}", s.name), p.value());
         }
-        d.insert("global.GUITAR".into(), self.guitar.value());
         for (p, s) in self.amp.iter().zip(&spec::AMP_KNOBS) {
             d.insert(format!("amp.{}", s.name), p.value());
         }
@@ -256,7 +251,6 @@ impl TubeParams {
         for (p, s) in self.globals.iter().zip(&spec::GLOBALS) {
             v.push((format!("global.{}", s.name), p.as_ptr(), "Global".into()));
         }
-        v.push(("global.GUITAR".into(), self.guitar.as_ptr(), "Global".into()));
         for (p, s) in self.amp.iter().zip(&spec::AMP_KNOBS) {
             v.push((format!("amp.{}", s.name), p.as_ptr(), "Amp".into()));
         }

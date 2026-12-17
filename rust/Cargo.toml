@@ -4,13 +4,15 @@ version = "1.1.0"
 edition = "2021"
 description = "Tube Foundry: guitar amp, effects and eight-track recorder, based on Jwala by gvrocksnow"
 license = "GPL-3.0-or-later"
+authors = ["Ray-Ray Lalonde", "gvrocksnow and the Jwala contributors"]
+homepage = "https://www.artificialroots.com/"
 
 [lib]
 name = "jwala_plugin"
 crate-type = ["cdylib", "lib"]
 
 [[bin]]
-name = "jwala"
+name = "tube-foundry"
 path = "src/main.rs"
 
 [dependencies]

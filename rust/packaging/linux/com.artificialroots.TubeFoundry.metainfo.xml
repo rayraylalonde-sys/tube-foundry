@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.artificialroots.TubeFoundry</id>
+  <name>Tube Foundry</name>
+  <summary>Guitar amps, pedals, effects and an eight-track recorder</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later AND CC-BY-SA-4.0</project_license>
+  <developer id="com.artificialroots">
+    <name>Ray-Ray Lalonde</name>
+  </developer>
+  <description>
+    <p>
+      Tube Foundry is a guitar amp simulator with a full signal chain: pedals, three amps (MOLTEN modern high gain,
+      BLACKIRON classic crunch and the FLUX acoustic simulator), speaker cabinets with movable mics, a graphic EQ and
+      stereo effects, plus a tuner and an eight-track recorder where every take keeps its amp and effects.
+    </p>
+    <p>
+      Tube Foundry is a fork of Jwala by gvrocksnow, created by Ray-Ray Lalonde (artificialroots.com). It is not
+      affiliated with or distributed by the Jwala project. Thanks to gvrocksnow and the Jwala contributors.
+    </p>
+  </description>
+  <launchable type="desktop-id">com.artificialroots.TubeFoundry.desktop</launchable>
+  <url type="homepage">https://www.artificialroots.com/</url>
+  <url type="vcs-browser">https://github.com/rayraylalonde-sys/tube-foundry</url>
+  <url type="bugtracker">https://github.com/rayraylalonde-sys/tube-foundry/issues</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>The MOLTEN amp</caption>
+      <image>https://raw.githubusercontent.com/rayraylalonde-sys/tube-foundry/main/docs/screenshots/tube-foundry.png</image>
+    </screenshot>
+  </screenshots>
+  <categories>
+    <category>AudioVideo</category>
+    <category>Audio</category>
+    <category>Music</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="1.2.0" date="2026-12-31">
+      <description>
+        <ul>
+          <li>The recorder has eight tracks.</li>
+          <li>INPUT is a plain input level and OUTPUT a plain output level.</li>
+          <li>Installers for Linux: a .deb package and Flatpak.</li>
+        </ul>
+      </description>
+    </release>
+    <release version="1.1.0" date="2026-12-17"/>
+  </releases>
+</component>

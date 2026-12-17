@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Tube Foundry
+GenericName=Guitar Amp Simulator
+Comment=Guitar amps, pedals, effects and an eight-track recorder
+Exec=tube-foundry
+Icon=com.artificialroots.TubeFoundry
+Terminal=false
+Categories=AudioVideo;Audio;Music;
+Keywords=guitar;amp;amplifier;effects;pedal;cabinet;recorder;jack;
+StartupWMClass=TubeFoundry

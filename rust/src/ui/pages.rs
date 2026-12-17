@@ -2193,8 +2193,11 @@ fn audio_settings(app: &mut App, p: &mut Painter, w: f32, h: f32) {
     let (a1, a2) = wrap2(hint, hr.w);
     p.text(Font::Regular, 8.5, &a1, hr.x, hr.y, DIM);
     p.text(Font::Regular, 8.5, &a2, hr.x, hr.y + 16.0, DIM);
-    p.text(Font::Semibold, 8.5, concat!("Tube Foundry ", env!("CARGO_PKG_VERSION")), r.x + 24.0, r.bottom() - 51.0, TEXT);
-    p.text(Font::Regular, 7.5, "Based on Jwala by gvrocksnow. Free software, GPL-3.0.", r.x + 24.0, r.bottom() - 34.0, DIM);
+    // credits, left of the buttons
+    let cw = r.w - 48.0 - 280.0;
+    p.text_fit(Font::Semibold, 8.5, concat!("Tube Foundry ", env!("CARGO_PKG_VERSION"), " by Ray-Ray Lalonde"), Rect::new(r.x + 24.0, r.bottom() - 60.0, cw, 16.0), 0.0, TEXT);
+    p.text_fit(Font::Regular, 7.5, "artificialroots.com. A fork of Jwala by gvrocksnow", Rect::new(r.x + 24.0, r.bottom() - 43.0, cw, 14.0), 0.0, DIM);
+    p.text_fit(Font::Regular, 7.5, "Thanks to the Jwala team; not affiliated. GPL-3.0", Rect::new(r.x + 24.0, r.bottom() - 28.0, cw, 14.0), 0.0, DIM);
     let col = if running { rgb(120, 220, 140) } else { rgb(230, 120, 90) };
     p.text_fit(Font::Semibold, 8.5, &status, Rect::new(r.x + 24.0, r.bottom() - 82.0, r.w - 48.0, 20.0), 0.0, col);
     button(app, p, Rect::new(r.right() - 24.0 - 150.0, r.bottom() - 52.0, 150.0, 34.0), "APPLY & START", Hit::ApplyAudio, true, 9.0);

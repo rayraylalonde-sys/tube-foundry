@@ -125,9 +125,17 @@ pub fn load_user(name: &str) -> Option<State> {
 pub fn upgrade(st: &mut State) {
     lift_treble(st);
     split_mics(st);
-    // up to 1.0 INPUT was what drove the amp: that stays as it was set, and INPUT now only turns the sound up and down
-    if let (Some(v), None) = (st.get("global.INPUT").copied(), st.get("global.GUITAR")) {
-        st.insert("global.GUITAR".into(), v);
+    from_1_1(st);
+}
+
+/// 1.1 drove the amp at a hidden level (GUITAR) and used INPUT only as a volume. INPUT drives the amp again: it takes
+/// GUITAR's place, and OUTPUT makes up the volume INPUT was giving, so the sound is the same.
+fn from_1_1(st: &mut State) {
+    let Some(guitar) = st.remove("global.GUITAR") else { return };
+    let Some(input) = st.insert("global.INPUT".into(), guitar) else { return };
+    if let Some(out) = st.get_mut("global.OUTPUT") {
+        let loud = crate::spec::loudness_1_1(input, guitar);
+        *out = if loud <= 0.0 { 0.0 } else { (*out + (20.0 * loud.log10()) as f32 / 46.0).clamp(0.0, 1.0) };
     }
 }
 
