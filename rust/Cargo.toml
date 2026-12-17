@@ -2,7 +2,7 @@
 name = "jwala"
 version = "1.1.0"
 edition = "2021"
-description = "Tube Foundry: guitar amp, effects and four-track recorder, based on Jwala by gvrocksnow"
+description = "Tube Foundry: guitar amp, effects and eight-track recorder, based on Jwala by gvrocksnow"
 license = "GPL-3.0-or-later"
 
 [lib]

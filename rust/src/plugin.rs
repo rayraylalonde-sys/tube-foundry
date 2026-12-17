@@ -42,7 +42,7 @@ pub struct Shared {
     pub cab_request: AtomicBool,
     /// IRs the audio thread swapped out, dropped on the next build (keeps deallocation off the audio thread).
     retired_ir: Mutex<Vec<PreparedIr>>,
-    /// The four-track recorder (standalone only).
+    /// The eight-track recorder (standalone only).
     pub recorder: std::sync::OnceLock<Arc<crate::standalone::recorder::Recorder>>,
     /// The amp is playing a recorded track, not what the interface sends (which is all the CLIP light is about).
     pub reamping: AtomicBool,

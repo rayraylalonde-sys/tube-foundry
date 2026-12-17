@@ -1,4 +1,4 @@
-//! The recorder's dock: a slim transport bar along the bottom of every page, and the four tracks that slide up from it.
+//! The recorder's dock: a slim transport bar along the bottom of every page, and the eight tracks that slide up from it.
 //! The page above is drawn smaller to make room (`page_view`).
 
 use super::pages::{button, hot, pressed, with, ACCENT, DIM, HEADER, TEXT, WARN};
@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering::Relaxed;
 
 pub const BAR: f32 = 46.0;
 const RULER: f32 = 31.0;
-const LANE: f32 = 42.0;
+const LANE: f32 = 32.0;
 const TRACKS_H: f32 = RULER + LANE * TRACKS as f32 + 6.0;
 /// The controls left of the waveforms.
 pub const STRIP: f32 = 476.0;
@@ -20,7 +20,10 @@ const MIN_PAGE: f32 = 604.0;
 /// The box on the ruler.
 const BLUE: Color = [1.0, 0.66, 0.26, 1.0];
 const RED: Color = [0.92, 0.26, 0.22, 1.0];
-const COLORS: [Color; TRACKS] = [[0.78, 0.30, 0.23, 1.0], [0.31, 0.52, 0.73, 1.0], [0.82, 0.60, 0.20, 1.0], [0.25, 0.59, 0.41, 1.0]];
+const COLORS: [Color; TRACKS] = [
+    [0.78, 0.30, 0.23, 1.0], [0.31, 0.52, 0.73, 1.0], [0.82, 0.60, 0.20, 1.0], [0.25, 0.59, 0.41, 1.0],
+    [0.58, 0.38, 0.72, 1.0], [0.22, 0.62, 0.64, 1.0], [0.80, 0.40, 0.56, 1.0], [0.58, 0.60, 0.26, 1.0],
+];
 
 /// A control in the dock.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -377,7 +380,8 @@ fn tracks(app: &mut App, p: &mut Painter, rec: &Recorder, r: Rect) {
         }
         p.fill(Rect::new(0.0, row.bottom() - 1.0, r.w, 1.0), rgba(255, 255, 255, 14));
         p.fill(Rect::new(0.0, row.y, 4.0, LANE - 1.0), col);
-        let (by, bh) = (row.y + 8.0, 25.0);
+        let bh = 25.0;
+        let by = row.y + ((LANE - bh) / 2.0).round();
         p.text_in(Font::Bold, 10.0, &format!("{}", t + 1), Rect::new(10.0, by, 14.0, bh), 0.5, 0.5, with(TEXT, 0.9));
 
         let armed = c.armed.load(Relaxed);

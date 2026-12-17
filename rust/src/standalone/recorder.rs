@@ -1,4 +1,4 @@
-//! The four-track recorder: transport, metronome and loop on the audio thread (`Deck`), takes, files and undo on a
+//! The eight-track recorder: transport, metronome and loop on the audio thread (`Deck`), takes, files and undo on a
 //! worker thread (`worker`), and the controls between them and the dock at the bottom of the window (`Recorder`).
 //!
 //! The tracks play after the amp, so a backing track never goes through it. A take is what the amp puts out, plus the dry
@@ -20,7 +20,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-pub const TRACKS: usize = 4;
+pub const TRACKS: usize = 8;
 /// Samples per waveform point.
 pub const PEAK: usize = 512;
 /// How far the amp's output is behind its input (the oversampling filters), in samples at any rate.
