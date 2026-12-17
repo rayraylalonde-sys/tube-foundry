@@ -210,8 +210,8 @@ impl Default for Jwala {
 
 impl Plugin for Jwala {
     const NAME: &'static str = "Tube Foundry";
-    const VENDOR: &'static str = "Tube Foundry";
-    const URL: &'static str = "";
+    const VENDOR: &'static str = "Ray-Ray Lalonde";
+    const URL: &'static str = "https://www.artificialroots.com/";
     const EMAIL: &'static str = "";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
@@ -272,8 +272,8 @@ impl Plugin for Jwala {
 }
 
 impl ClapPlugin for Jwala {
-    const CLAP_ID: &'static str = "com.tubefoundry.rig";
-    const CLAP_DESCRIPTION: Option<&'static str> = Some("Tube amp, cab and effects rig");
+    const CLAP_ID: &'static str = "com.artificialroots.tubefoundry";
+    const CLAP_DESCRIPTION: Option<&'static str> = Some("Guitar amps, pedals, cabinets and effects. A fork of Jwala by gvrocksnow.");
     const CLAP_MANUAL_URL: Option<&'static str> = None;
     const CLAP_SUPPORT_URL: Option<&'static str> = None;
     const CLAP_FEATURES: &'static [ClapFeature] = &[ClapFeature::AudioEffect, ClapFeature::Stereo, ClapFeature::Distortion];
