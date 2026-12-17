@@ -36,7 +36,7 @@ Copyright: gvrocksnow and the Jwala contributors
 License: CC-BY-SA-4.0
 C
 }
-control() {  # $1 root, $2 package, $3 depends, $4 summary, $5 description
+control() {  # $1 root, $2 package, $3 depends, $4 summary, $5 description, $6 extra fields (optional)
     mkdir -p "$1/DEBIAN"
     cat > "$1/DEBIAN/control" <<C
 Package: $2
@@ -48,7 +48,8 @@ Priority: optional
 Homepage: $home
 Depends: $3
 Installed-Size: $(du -ks "$1" | cut -f1)
-Description: $4
+${6:+$6
+}Description: $4
 $(printf '%s\n' "$5" | fold -s -w 78 | sed 's/^/ /')
 C
 }
@@ -67,17 +68,15 @@ doc "$r" tube-foundry
 control "$r" tube-foundry "$libs" "guitar amp simulator with effects and an eight-track recorder" \
 "Pedals, three amps, speaker cabinets with movable mics, a graphic EQ, stereo effects, a tuner and an eight-track recorder where every take keeps its amp and effects. Runs on JACK or ALSA, including PipeWire's JACK.
 .
-$credit"
-cat >> "$r/DEBIAN/control" <<C
-Recommends: pipewire-jack
-C
+$credit" "Recommends: pipewire-jack"
 chmod -R go-w "$r"
 dpkg-deb --root-owner-group --build "$r" "$out/tube-foundry_${version}_$arch.deb"
 
 # --- the plugin
 p=$(mktemp -d)
 install -Dm755 target/release/libjwala_plugin.so "$p/usr/lib/vst3/Tube Foundry.vst3/Contents/x86_64-linux/Tube Foundry.so"
-install -Dm755 target/release/libjwala_plugin.so "$p/usr/lib/clap/Tube Foundry.clap"
+mkdir -p "$p/usr/lib/clap"
+ln -s "../vst3/Tube Foundry.vst3/Contents/x86_64-linux/Tube Foundry.so" "$p/usr/lib/clap/Tube Foundry.clap"
 doc "$p" tube-foundry-plugin
 control "$p" tube-foundry-plugin "$(echo "$libs" | sed 's/libjack-jackd2-0 | libjack0 | pipewire-jack, //')" "guitar amp simulator plugin (VST3 and CLAP)" \
 "Tube Foundry's amps, pedals, cabinets, EQ and effects as a VST3 and CLAP plugin for your DAW. The recorder is only in the standalone app (package tube-foundry).
