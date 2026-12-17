@@ -745,24 +745,25 @@ fn head_thumb(app: &App, p: &mut Painter, b: Rect, img: &str) {
 /// The HEAD dropdown at the top right of the amp page: the current head's thumbnail and name, opening into a
 /// list of every head with a larger thumbnail.
 fn head_select(app: &mut App, p: &mut Painter, r: Rect, cur: usize) {
-    let (bw, bh) = (236.0, 30.0);
-    let br = Rect::new(r.right() - 30.0 - bw, r.y + 16.0, bw, bh);
+    // big enough that the head's name is the size of the page title beside it
+    let (bw, bh) = (320.0, 44.0);
+    let br = Rect::new(r.right() - 30.0 - bw, r.y + 12.0, bw, bh);
     let open = app.head_menu;
     p.text_in(Font::Bold, 8.0, "HEAD", Rect::new(br.x - 60.0, br.y, 52.0, bh), 1.0, 0.5, DIM);
     let bg = if open { rgb(51, 51, 54) } else if hot(app, Hit::HeadMenu) { rgb(41, 41, 44) } else { rgb(27, 27, 30) };
     p.rrect(br, 6.0, bg);
     p.rrect_stroke(br, 6.0, 1.0, with_alpha(ACCENT, 110));
     let (name, _, img) = HEADS[cur];
-    head_thumb(app, p, Rect::new(br.x + 4.0, br.y + 4.0, 56.0, bh - 8.0), img);
-    p.text_fit(Font::Bold, 9.5, name, Rect::new(br.x + 68.0, br.y, bw - 96.0, bh), 0.0, TEXT);
-    p.text_in(Font::Bold, 10.5, if open { "▴" } else { "▾" }, Rect::new(br.right() - 26.0, br.y, 20.0, bh), 0.5, 0.5, ACCENT);
+    head_thumb(app, p, Rect::new(br.x + 5.0, br.y + 5.0, 72.0, bh - 10.0), img);
+    p.text_fit(Font::Semibold, 15.0, name, Rect::new(br.x + 88.0, br.y, bw - 118.0, bh), 0.0, TEXT);
+    p.text_in(Font::Bold, 13.0, if open { "▴" } else { "▾" }, Rect::new(br.right() - 26.0, br.y, 20.0, bh), 0.5, 0.5, ACCENT);
     app.hits.push((br, Hit::HeadMenu));
     if !open {
         return;
     }
 
     let row = 52.0;
-    let mw = 320.0;
+    let mw = 320.0f32.max(bw);
     let notice = wrap_lines(Font::Regular, NOTICE_PT, TRADEMARK_NOTICE, mw - 28.0);
     let foot = 14.0 + notice.len() as f32 * NOTICE_LINE;
     let m = Rect::new(br.right() - mw, br.bottom() + 4.0, mw, HEADS.len() as f32 * row + 8.0 + foot);
@@ -1463,7 +1464,12 @@ fn cab_page(app: &mut App, p: &mut Painter, r: Rect) {
     let model = app.params.cab_model.value().clamp(0, 4) as u64;
     p.grad(r, 0.0, IRON_TOP, IRON_LOW);
     p.text(Font::Semibold, 15.0, "CABINET", 30.0, r.y + 20.0, rgb(246, 236, 216));
-    p.text(Font::Regular, 9.0, "Drag a mic from the dust cap out to the cone, or click a speaker to move the selected mic to it", 33.0, r.y + 52.0, rgba(226, 212, 190, 160));
+    if app.params.channel.value() == spec::ACOUSTIC {
+        // an acoustic isn't played through a speaker: say so where it can't be missed
+        p.text(Font::Semibold, 10.0, "FLUX is an acoustic guitar, so it skips the speaker cabinet: changing cabinets does nothing. Only the mics and room shape its sound.", 33.0, r.y + 52.0, rgb(255, 190, 110));
+    } else {
+        p.text(Font::Regular, 9.0, "Drag a mic from the dust cap out to the cone, or click a speaker to move the selected mic to it", 33.0, r.y + 52.0, rgba(226, 212, 190, 160));
+    }
 
     // GPU soft shadows like the amp page: the cab on the slate, then the mic and its stand on the cab
     let u = l.slot.w / 1.6;
