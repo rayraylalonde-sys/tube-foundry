@@ -4,6 +4,7 @@
 
 #[cfg(windows)]
 pub mod asio;
+pub mod recorder;
 pub mod update;
 
 use crate::params::TubeParams;
@@ -66,7 +67,7 @@ impl Driver {
 }
 
 /// Audio device configuration, saved with the standalone's state.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct AudioSettings {
     pub driver: Driver,
@@ -75,6 +76,31 @@ pub struct AudioSettings {
     pub output_device: String,
     pub input_channel: usize,
     pub di_file: String,
+    /// Samples per block and samples per second asked for (JACK and ALSA).
+    pub buffer: u32,
+    pub rate: u32,
+    /// How much earlier to put recorded takes, for an interface that is slower than it says, in ms.
+    pub rec_offset: i32,
+}
+
+/// What ⚙ Settings offers.
+pub const BUFFERS: [u32; 7] = [32, 64, 96, 128, 256, 512, 1024];
+pub const RATES: [u32; 4] = [44100, 48000, 88200, 96000];
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        AudioSettings {
+            driver: Driver::default(),
+            asio_driver: String::new(),
+            input_device: String::new(),
+            output_device: String::new(),
+            input_channel: 1, // the guitar jack here; an interface with one input uses that
+            di_file: String::new(),
+            buffer: 128,
+            rate: 48000,
+            rec_offset: 0,
+        }
+    }
 }
 
 impl AudioSettings {
@@ -87,9 +113,14 @@ impl AudioSettings {
         }
     }
 
-    /// First run on macOS / Linux: the OS's standard driver (Core Audio / ALSA).
+    /// First run on macOS / Linux: JACK if a server (or PipeWire in its place) answers, as it shares the interface with
+    /// the other apps; otherwise the OS's standard driver (Core Audio / ALSA).
     #[cfg(not(windows))]
     pub fn first_run() -> AudioSettings {
+        #[cfg(not(target_os = "macos"))]
+        if jack::Client::new("Tube Foundry probe", jack::ClientOptions::NO_START_SERVER).is_ok() {
+            return AudioSettings { driver: Driver::Jack, ..Default::default() };
+        }
         AudioSettings::default()
     }
 
@@ -184,7 +215,7 @@ impl AudioHost {
         let (done_tx, done_rx) = channel::<Result<String, String>>();
         let (s, running, asio_inputs) = (s.clone(), self.running.clone(), self.asio_inputs.clone());
         let join = std::thread::Builder::new()
-            .name("jwala audio".into())
+            .name("foundry audio".into())
             .spawn(move || {
                 #[cfg(not(windows))]
                 let _ = &asio_inputs;
@@ -192,6 +223,8 @@ impl AudioHost {
                     #[cfg(windows)]
                     Driver::Asio => run_asio(&s, params, shared, rx, &done_tx, &running, &asio_inputs),
                     Driver::DiFile => run_file(&s, params, shared, rx, &done_tx, &running),
+                    #[cfg(not(any(windows, target_os = "macos")))]
+                    Driver::Jack => run_jack(&s, params, shared, rx, &done_tx, &running),
                     d if Driver::AVAILABLE.contains(&d) => run_cpal(&s, params, shared, rx, &done_tx, &running),
                     d => Err(format!("{} isn't available on this OS — open ⚙ Settings", d.label())),
                 };
@@ -268,14 +301,13 @@ impl Drop for AudioHost {
 /// Waits for commands, building cab IRs when the audio thread asks. Returns on Stop.
 fn control_loop(rx: &Receiver<Cmd>, shared: &Shared, mut on_tick: impl FnMut() -> bool, mut panel: impl FnMut()) {
     loop {
-        match rx.recv_timeout(Duration::from_millis(40)) {
+        match rx.recv_timeout(Duration::from_millis(15)) {
             Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => return,
             Ok(Cmd::Panel) => panel(),
             Err(RecvTimeoutError::Timeout) => {}
         }
-        let m = shared.cab_request.swap(-1, Ordering::Relaxed);
-        if m >= 0 {
-            shared.build_cab(m as usize);
+        if shared.cab_request.swap(false, Ordering::Relaxed) {
+            shared.build_cab();
         }
         if !on_tick() {
             return;
@@ -283,12 +315,42 @@ fn control_loop(rx: &Receiver<Cmd>, shared: &Shared, mut on_tick: impl FnMut() -
     }
 }
 
-fn engine_fn(params: &Arc<TubeParams>, shared: &Arc<Shared>, fs: f64) -> impl FnMut(&mut [f32], &mut [f32]) + Send + 'static {
+/// Tells the recorder which two inputs of the interface its tracks can choose from, and the one to use when they haven't.
+fn set_inputs(s: &AudioSettings, shared: &Shared) {
+    if let Some(r) = shared.recorder.get() {
+        r.default_input.store((s.input_channel & 1) as u32, Ordering::Relaxed);
+        r.first_input.store((s.input_channel & !1) as u32, Ordering::Relaxed);
+    }
+}
+
+/// The rig and the recorder: `l` (and `r`, with `two` inputs) hold the interface's inputs on entry, the sound on return.
+fn engine_fn(params: &Arc<TubeParams>, shared: &Arc<Shared>, fs: f64, two: bool) -> impl FnMut(&mut [f32], &mut [f32]) + Send + 'static {
     let mut engine = Engine::new(params.clone(), shared.clone(), fs, MAX_BLOCK);
     let sh = shared.clone();
+    let mut deck = shared.recorder.get().map(|r| recorder::Deck::new(r.clone(), fs));
+    let mut dry = vec![0.0f32; MAX_BLOCK];
+    // which input is heard: 0 the first, 1 the second, going from one to the other without a click
+    let mut which = shared.recorder.get().map_or(0.0, |r| r.live_input() as f32);
     move |l: &mut [f32], r: &mut [f32]| {
         let sh = &sh;
-        engine.process(l, r, &mut |m| sh.cab_request.store(m as i32, Ordering::Relaxed));
+        sh.block_size.store(l.len() as u32, Ordering::Relaxed);
+        let n = l.len().min(dry.len());
+        if two {
+            let to = sh.recorder.get().map_or(0.0, |r| r.live_input() as f32);
+            for (a, b) in l.iter_mut().zip(r.iter()) {
+                which += (to - which).clamp(-1.0 / 128.0, 1.0 / 128.0);
+                *a = *a * (1.0 - which) + b * which;
+            }
+        }
+        dry[..n].copy_from_slice(&l[..n]);
+        if let Some(d) = &mut deck {
+            d.before(&mut l[..n]);
+            sh.reamping.store(d.reamping(), Ordering::Relaxed);
+        }
+        engine.process(l, r, &mut || sh.cab_request.store(true, Ordering::Relaxed));
+        if let Some(d) = &mut deck {
+            d.process(&dry[..n], &mut l[..n], &mut r[..n]);
+        }
     }
 }
 
@@ -311,7 +373,7 @@ fn run_asio(
     *inputs.lock().unwrap() = (entry.name.clone(), drv.input_names());
     let start = |drv: &mut asio::Driver| -> Result<String, String> {
         let (fs, frames) = (drv.sample_rate(), drv.preferred_buffer());
-        let rt = asio::Runtime::new(Box::new(engine_fn(&params, &shared, fs)), frames.max(MAX_BLOCK));
+        let rt = asio::Runtime::new(Box::new(engine_fn(&params, &shared, fs, false)), frames.max(MAX_BLOCK));
         drv.start(s.input_channel, frames, rt)?;
         Ok(format!("ASIO · {} · {:.1} kHz · {} smp", entry.name, fs / 1000.0, frames))
     };
@@ -375,11 +437,30 @@ fn find_device(host: &cpal::Host, name: &str, input: bool) -> Option<cpal::Devic
     found.or_else(|| if input { host.default_input_device() } else { host.default_output_device() })
 }
 
+/// The device's stereo output at `rate` if it can run there, otherwise its own default.
+fn output_config(dev: &cpal::Device, rate: u32) -> Result<cpal::SupportedStreamConfig, String> {
+    let def = dev.default_output_config().map_err(|e| e.to_string())?;
+    if !cfg!(all(unix, not(target_os = "macos"))) || def.sample_rate().0 == rate {
+        return Ok(def); // elsewhere the OS's own settings decide
+    }
+    let at = dev.supported_output_configs().ok().and_then(|it| {
+        it.filter(|c| c.min_sample_rate().0 <= rate && c.max_sample_rate().0 >= rate && matches!(c.sample_format(), cpal::SampleFormat::F32 | cpal::SampleFormat::I32 | cpal::SampleFormat::I16))
+            .min_by_key(|c| ((c.channels() as i32 - 2).abs(), c.sample_format() != def.sample_format()))
+    });
+    Ok(at.map(|c| c.with_sample_rate(cpal::SampleRate(rate))).unwrap_or(def))
+}
+
+/// Block size to ask ALSA for; the other systems set their own.
+fn buffer_size(n: u32) -> cpal::BufferSize {
+    if cfg!(all(unix, not(target_os = "macos"))) && n > 0 { cpal::BufferSize::Fixed(n) } else { cpal::BufferSize::Default }
+}
+
 /// Builds an output stream; `fill(l, r)` renders `l.len()` frames of stereo.
-fn output_stream(dev: &cpal::Device, mut fill: impl FnMut(&mut [f32], &mut [f32]) + Send + 'static) -> Result<(cpal::Stream, u32, usize), String> {
-    let cfg = dev.default_output_config().map_err(|e| e.to_string())?;
+fn output_stream(dev: &cpal::Device, rate: u32, buffer: u32, mut fill: impl FnMut(&mut [f32], &mut [f32]) + Send + 'static) -> Result<(cpal::Stream, u32, usize), String> {
+    let cfg = output_config(dev, rate)?;
     let fmt = cfg.sample_format();
-    let config: cpal::StreamConfig = cfg.into();
+    let mut config: cpal::StreamConfig = cfg.into();
+    config.buffer_size = buffer_size(buffer);
     let ch = config.channels as usize;
     let fs = config.sample_rate.0;
     let mut l = vec![0.0f32; MAX_BLOCK];
@@ -441,7 +522,8 @@ const RATE_SETTINGS: &str = "Audio MIDI Setup";
 #[cfg(not(any(windows, target_os = "macos")))]
 const RATE_SETTINGS: &str = "your sound server's settings (or pick JACK)";
 
-fn input_stream(dev: &cpal::Device, rate: u32, channel: usize, fifo: Arc<Fifo>) -> Result<cpal::Stream, String> {
+/// Puts input `first` and the one after it in the FIFO, by turns (the same one twice if it is the last).
+fn input_stream(dev: &cpal::Device, rate: u32, buffer: u32, first: usize, fifo: Arc<Fifo>) -> Result<cpal::Stream, String> {
     // the input must run at the output's rate (WASAPI shared mode, Core Audio and ALSA hw devices
     // don't resample for us)
     let cfg = dev
@@ -452,10 +534,11 @@ fn input_stream(dev: &cpal::Device, rate: u32, channel: usize, fifo: Arc<Fifo>) 
         .map(|c| c.with_sample_rate(cpal::SampleRate(rate)))
         .ok_or_else(|| format!("the input device can't run at {} kHz like the output — set both to the same rate in {RATE_SETTINGS}", rate as f32 / 1000.0))?;
     let fmt = cfg.sample_format();
-    let config: cpal::StreamConfig = cfg.into();
+    let mut config: cpal::StreamConfig = cfg.into();
+    config.buffer_size = buffer_size(buffer);
     let ch = config.channels as usize;
-    let pick = channel.min(ch - 1);
-    fn build<T: SizedSample>(dev: &cpal::Device, config: &cpal::StreamConfig, ch: usize, pick: usize, fifo: Arc<Fifo>) -> Result<cpal::Stream, String>
+    let pick = [first.min(ch - 1), (first + 1).min(ch - 1)];
+    fn build<T: SizedSample>(dev: &cpal::Device, config: &cpal::StreamConfig, ch: usize, pick: [usize; 2], fifo: Arc<Fifo>) -> Result<cpal::Stream, String>
     where
         f32: FromSample<T>,
     {
@@ -463,7 +546,9 @@ fn input_stream(dev: &cpal::Device, rate: u32, channel: usize, fifo: Arc<Fifo>) 
             config,
             move |data: &[T], _| {
                 for f in data.chunks(ch) {
-                    fifo.push(<f32 as FromSample<T>>::from_sample_(f[pick]));
+                    for p in pick {
+                        fifo.push(<f32 as FromSample<T>>::from_sample_(f[p]));
+                    }
                 }
             },
             |e| eprintln!("audio input error: {e}"),
@@ -485,31 +570,160 @@ fn run_cpal(s: &AudioSettings, params: Arc<TubeParams>, shared: Arc<Shared>, rx:
     let host = s.driver.cpal_host()?;
     let out_dev = find_device(&host, &s.output_device, false).ok_or("no output device")?;
     let in_dev = find_device(&host, &s.input_device, true).ok_or("no input device")?;
-    let fs = out_dev.default_output_config().map_err(|e| e.to_string())?.sample_rate().0;
+    let fs = output_config(&out_dev, s.rate)?.sample_rate().0;
+    set_inputs(s, &shared);
     let fifo = Arc::new(Fifo::new(1 << 16));
-    let mut process = engine_fn(&params, &shared, fs as f64);
+    let mut process = engine_fn(&params, &shared, fs as f64, true);
     let f2 = fifo.clone();
-    let (out, fs, _) = output_stream(&out_dev, move |l, r| {
+    let (out, fs, _) = output_stream(&out_dev, s.rate, s.buffer, move |l, r| {
         let n = l.len();
-        // keep the input→output latency bounded: drop input that piled up beyond a few blocks
-        let have = f2.len();
-        if have > n * 3 + 1024 {
-            f2.skip(have - n * 2);
+        // Keep the input→output latency bounded. Every output block missed leaves one more block of input waiting, and
+        // what waits is heard as delay for as long as audio runs: more than two blocks is never needed, so drop it.
+        let have = f2.len() / 2;
+        if have > n * 3 {
+            f2.skip((have - n * 2) * 2);
         }
-        for v in l.iter_mut() {
-            *v = if f2.len() > 0 { f2.pop() } else { 0.0 };
+        for (a, b) in l.iter_mut().zip(r.iter_mut()) {
+            (*a, *b) = if f2.len() > 1 { (f2.pop(), f2.pop()) } else { (0.0, 0.0) };
         }
         process(l, r);
     })?;
-    let inp = input_stream(&in_dev, fs, s.input_channel, fifo)?;
+    let inp = input_stream(&in_dev, fs, s.buffer, s.input_channel & !1, fifo)?;
     inp.play().map_err(|e| e.to_string())?;
     out.play().map_err(|e| e.to_string())?;
     running.store(true, Ordering::Relaxed);
     let names = (in_dev.name().unwrap_or_default(), out_dev.name().unwrap_or_default());
     let _ = done.send(Ok(format!("{} · {} → {} · {:.1} kHz", s.driver.label(), names.0, names.1, fs as f32 / 1000.0)));
+    if let Some(r) = shared.recorder.get() {
+        // a block in, up to two waiting between the streams, a block out
+        r.latency.store(3 * s.buffer.max(64), Ordering::Relaxed);
+        r.offset.store(s.rec_offset as i64 * fs as i64 / 1000, Ordering::Relaxed);
+    }
     control_loop(&rx, &shared, || true, || {});
     drop(inp);
     drop(out);
+    Ok(())
+}
+
+// ------------------------------------------------------------------ JACK
+
+/// What the JACK server tells its clients: it has gone, or it dropped a block.
+#[cfg(not(any(windows, target_os = "macos")))]
+struct JackNotes {
+    gone: Arc<AtomicBool>,
+    xruns: Arc<AtomicU32>,
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+impl jack::NotificationHandler for JackNotes {
+    fn shutdown(&mut self, _status: jack::ClientStatus, _reason: &str) {
+        self.gone.store(true, Ordering::Relaxed);
+    }
+    fn xrun(&mut self, _: &jack::Client) -> jack::Control {
+        self.xruns.fetch_add(1, Ordering::Relaxed);
+        jack::Control::Continue
+    }
+}
+
+/// Live input through JACK, or PipeWire in its place: one client with the input and the outputs, so every block goes in,
+/// through the rig and out in the same cycle. (cpal makes a client for each direction, and what it takes to hand samples
+/// from one to the other is delay, which grows with every dropped block.)
+#[cfg(not(any(windows, target_os = "macos")))]
+fn run_jack(s: &AudioSettings, params: Arc<TubeParams>, shared: Arc<Shared>, rx: Receiver<Cmd>, done: &Sender<Result<String, String>>, running: &AtomicBool) -> Result<(), String> {
+    // PipeWire reads the block size and rate a client wants from here when it connects
+    std::env::set_var("PIPEWIRE_QUANTUM", format!("{}/{}", s.buffer.max(16), s.rate.max(8000)));
+    let (client, _) = jack::Client::new("Tube Foundry", jack::ClientOptions::NO_START_SERVER)
+        .map_err(|_| "JACK isn't answering — install pipewire-jack (and start Tube Foundry from its menu entry), or pick ALSA in ⚙ Settings".to_string())?;
+    let err = |e: jack::Error| e.to_string();
+    let input = client.register_port("input_1", jack::AudioIn::default()).map_err(err)?;
+    let second = client.register_port("input_2", jack::AudioIn::default()).map_err(err)?;
+    let mut left = client.register_port("out_left", jack::AudioOut::default()).map_err(err)?;
+    let mut right = client.register_port("out_right", jack::AudioOut::default()).map_err(err)?;
+    let names = [input.name().map_err(err)?, second.name().map_err(err)?, left.name().map_err(err)?, right.name().map_err(err)?];
+    let fs = client.sample_rate();
+    set_inputs(s, &shared);
+    let mut process = engine_fn(&params, &shared, fs as f64, true);
+    let (mut work_l, mut work_r) = (vec![0.0f32; 8192], vec![0.0f32; 8192]);
+    let handler = jack::ClosureProcessHandler::new(move |_: &jack::Client, ps: &jack::ProcessScope| {
+        // Work in buffers of our own and hand over finished sound only: when a block runs late the card plays whatever is
+        // in the port's buffer, and the levels between the stages are far above the output's.
+        let (out_l, out_r) = (left.as_mut_slice(ps), right.as_mut_slice(ps));
+        let n = out_l.len().min(work_l.len());
+        let (l, r) = (&mut work_l[..n], &mut work_r[..n]);
+        l.copy_from_slice(&input.as_slice(ps)[..n]);
+        r.copy_from_slice(&second.as_slice(ps)[..n]);
+        process(l, r);
+        out_l[..n].copy_from_slice(l);
+        out_r[..n].copy_from_slice(r);
+        out_l[n..].fill(0.0);
+        out_r[n..].fill(0.0);
+        jack::Control::Continue
+    });
+    let (gone, xruns) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU32::new(0)));
+    let active = client.activate_async(JackNotes { gone: gone.clone(), xruns: xruns.clone() }, handler).map_err(err)?;
+
+    // the default interface's ports: the server lists it as "system"
+    let c = active.as_client();
+    let find = |pat: &str, flags: jack::PortFlags| {
+        let named = c.ports(Some(pat), Some("audio"), jack::PortFlags::empty());
+        if !named.is_empty() {
+            return named;
+        }
+        let physical = c.ports(None, Some("audio"), flags | jack::PortFlags::IS_PHYSICAL);
+        if !physical.is_empty() {
+            return physical;
+        }
+        // virtual devices only: anything but our own ports and the copies of what is being played
+        c.ports(None, Some("audio"), flags).into_iter().filter(|p| !names.contains(p) && !p.contains("monitor")).collect()
+    };
+    let mut capture = find("^system:capture_.*", jack::PortFlags::IS_OUTPUT);
+    let mut playback = find("^system:playback_.*", jack::PortFlags::IS_INPUT);
+    // the list of ports can still be arriving just after connecting
+    for _ in 0..30 {
+        if !capture.is_empty() && !playback.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        capture = find("^system:capture_.*", jack::PortFlags::IS_OUTPUT);
+        playback = find("^system:playback_.*", jack::PortFlags::IS_INPUT);
+    }
+    // both of a pair, so every track can choose its own
+    for (i, name) in names[..2].iter().enumerate() {
+        let from = capture.get((s.input_channel & !1) + i).or(capture.last()).ok_or("JACK has no audio input")?;
+        c.connect_ports_by_name(from, name).map_err(err)?;
+    }
+    if playback.is_empty() {
+        return Err("JACK has no audio output".into());
+    }
+    for (i, name) in names[2..].iter().enumerate() {
+        let to = playback.get(i).unwrap_or(&playback[0]);
+        c.connect_ports_by_name(name, to).map_err(err)?;
+    }
+
+    running.store(true, Ordering::Relaxed);
+    let _ = done.send(Ok(format!("JACK · {:.1} kHz", fs as f32 / 1000.0)));
+    if let Some(r) = shared.recorder.get() {
+        r.offset.store(s.rec_offset as i64 * fs as i64 / 1000, Ordering::Relaxed);
+    }
+    // the interface's round trip, for lining up takes: the server knows it once the cards run, and it follows the block size
+    let round_trip = || {
+        let way = |port: &str, t: jack::LatencyType| c.port_by_name(port).map_or(0, |p| p.get_latency_range(t).1);
+        let n = way(&names[0], jack::LatencyType::Capture) + way(&names[2], jack::LatencyType::Playback);
+        // (one that says nothing has at least its own block each way)
+        if n == 0 { 2 * shared.block_size.load(Ordering::Relaxed) } else { n }
+    };
+    let tick = || {
+        if let Some(r) = shared.recorder.get() {
+            r.latency.store(round_trip(), Ordering::Relaxed);
+        }
+        !gone.load(Ordering::Relaxed)
+    };
+    control_loop(&rx, &shared, tick, || {});
+    let n = xruns.load(Ordering::Relaxed);
+    if n > 0 {
+        eprintln!("JACK: {n} dropped blocks this session");
+    }
+    let _ = active.deactivate();
     Ok(())
 }
 
@@ -535,11 +749,11 @@ fn run_file(s: &AudioSettings, params: Arc<TubeParams>, shared: Arc<Shared>, rx:
     }
     let host = cpal::default_host();
     let out_dev = find_device(&host, &s.output_device, false).ok_or("no output device")?;
-    let fs = out_dev.default_output_config().map_err(|e| e.to_string())?.sample_rate().0;
+    let fs = output_config(&out_dev, s.rate)?.sample_rate().0;
     let di = crate::dsp::convolver::resample(&mono, spec.sample_rate, fs);
-    let mut process = engine_fn(&params, &shared, fs as f64);
+    let mut process = engine_fn(&params, &shared, fs as f64, false);
     let mut pos = 0usize;
-    let (out, _, _) = output_stream(&out_dev, move |l, r| {
+    let (out, _, _) = output_stream(&out_dev, s.rate, s.buffer, move |l, r| {
         for v in l.iter_mut() {
             *v = di[pos];
             pos = (pos + 1) % di.len();

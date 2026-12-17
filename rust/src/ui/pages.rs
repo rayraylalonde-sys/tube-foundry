@@ -1,6 +1,7 @@
 //! Everything on screen, ported from the C# WinForms pages (HeaderBar, PedalPage, AmpPanel,
 //! CabPage, TunerPanel). Drawn every frame; each frame also records the click regions.
 
+use super::dock;
 use super::painter::{rgb, rgba, with_alpha, Color, Painter, Rect, ShadowTerm, TexId};
 use super::text::{self, Font};
 use super::{App, Field, Hit};
@@ -9,18 +10,28 @@ use crate::presets;
 use crate::spec::{self, EffectSpec};
 use std::sync::atomic::Ordering;
 
-const ACCENT: Color = [228.0 / 255.0, 230.0 / 255.0, 236.0 / 255.0, 1.0];
-const TEXT: Color = [235.0 / 255.0, 225.0 / 255.0, 205.0 / 255.0, 1.0];
-const DIM: Color = [150.0 / 255.0, 140.0 / 255.0, 125.0 / 255.0, 1.0];
+pub const ACCENT: Color = [1.0, 150.0 / 255.0, 52.0 / 255.0, 1.0];
+pub const TEXT: Color = [235.0 / 255.0, 225.0 / 255.0, 205.0 / 255.0, 1.0];
+pub const WARN: Color = [1.0, 0.62, 0.25, 1.0];
+pub const DIM: Color = [150.0 / 255.0, 140.0 / 255.0, 125.0 / 255.0, 1.0];
 const ROW1: f32 = 66.0;
 const ROW2: f32 = 50.0;
-const HEADER: f32 = ROW1 + ROW2;
+pub const HEADER: f32 = ROW1 + ROW2;
+
+/// `c` with its opacity times `a`.
+pub fn with(c: Color, a: f32) -> Color {
+    [c[0], c[1], c[2], c[3] * a]
+}
 
 pub fn draw(app: &mut App, p: &mut Painter, dt: f64) {
     let (w, h) = app.size();
     // anything beyond the layout (spare room while the window is being resized) in the frame colour
     p.fill(Rect::new(0.0, 0.0, 1e5, 1e5), rgb(15, 15, 17));
-    let body = Rect::new(0.0, HEADER, w, h - HEADER);
+    // the page, drawn smaller when the recorder's dock leaves it less room than it needs
+    let (body, sc) = dock::page_view(app);
+    let dy = HEADER * (1.0 - sc);
+    let mark = p.begin_group(sc);
+    p.push_clip(body);
     if app.tuner_open {
         tuner(app, p, body, dt);
     } else {
@@ -32,16 +43,28 @@ pub fn draw(app: &mut App, p: &mut Painter, dt: f64) {
             _ => pedal_page(app, p, body, true),
         }
     }
+    p.pop_clip();
+    p.end_group(mark, sc, dy);
+    let shrink = |r: &mut Rect| *r = Rect::new(r.x * sc, r.y * sc + dy, r.w * sc, r.h * sc);
+    app.hits.iter_mut().for_each(|(r, _)| shrink(r));
+    app.fader_tracks.iter_mut().for_each(|(_, r)| shrink(r));
     header(app, p, w);
+    dock::draw(app, p);
+    let above = dock::height(app);
     if let Some((msg, _)) = &app.message {
         let msg = msg.clone();
         let tw = text::measure(Font::Semibold, 9.5, &msg) + 32.0;
-        let r = Rect::new((w - tw) / 2.0, h - 54.0, tw, 32.0);
+        let r = Rect::new((w - tw) / 2.0, h - above - 44.0, tw, 32.0);
         p.rrect(r, 8.0, rgba(21, 21, 24, 235));
         p.rrect_stroke(r, 8.0, 1.0, with_alpha(ACCENT, 140));
         p.text_in(Font::Semibold, 9.5, &msg, r, 0.5, 0.5, TEXT);
     }
-    update_banner(app, p, w);
+    if let Some((r, lines)) = app.tip.take() {
+        p.rrect(r, 6.0, rgba(14, 14, 17, 245));
+        p.rrect_stroke(r, 6.0, 1.0, with_alpha(ACCENT, 130));
+        p.text(Font::Bold, 8.5, &lines[0], r.x + 12.0, r.y + 6.0, TEXT);
+        p.text(Font::Semibold, 8.0, &lines[1], r.x + 12.0, r.y + 22.0, DIM);
+    }
     preset_menu(app, p);
     dialog(app, p, w, h);
     audio_settings(app, p, w, h);
@@ -56,11 +79,11 @@ pub fn draw(app: &mut App, p: &mut Painter, dt: f64) {
 
 // ===================================================================== widgets
 
-fn hot(app: &App, h: Hit) -> bool {
+pub fn hot(app: &App, h: Hit) -> bool {
     app.hot == Some(h) && app.pressed.is_none()
 }
 
-fn pressed(app: &App, h: Hit) -> bool {
+pub fn pressed(app: &App, h: Hit) -> bool {
     app.pressed == Some(h)
 }
 
@@ -74,7 +97,7 @@ fn led(p: &mut Painter, r: Rect, on: bool, c: Color) {
     p.ellipse_stroke(r, 1.0, rgba(0, 0, 0, 140));
 }
 
-fn button(app: &mut App, p: &mut Painter, r: Rect, label: &str, hit: Hit, active: bool, pt: f32) {
+pub fn button(app: &mut App, p: &mut Painter, r: Rect, label: &str, hit: Hit, active: bool, pt: f32) {
     let (h, pr) = (hot(app, hit), pressed(app, hit));
     let bg = if pr { rgb(63, 63, 66) } else if active { rgb(64, 64, 67) } else if h { rgb(51, 51, 54) } else { rgb(37, 37, 40) };
     p.rrect(r, 5.0, bg);
@@ -106,6 +129,7 @@ struct KnobLook {
     baked_shadow: bool,
     /// Where the pointer ends, as a fraction of the knob image's width.
     pointer_to: f32,
+    pointer: Color,
 }
 
 fn knob(app: &mut App, p: &mut Painter, r: Rect, k: Knob, img: TexId, look: KnobLook) {
@@ -128,7 +152,7 @@ fn knob(app: &mut App, p: &mut Painter, r: Rect, k: Knob, img: TexId, look: Knob
     let (x0, y0, x1, y1) = (cx + ang.cos() * p0, cy + ang.sin() * p0, cx + ang.cos() * p1, cy + ang.sin() * p1);
     let w = (r.w * 0.035).max(1.6);
     p.line(x0, y0, x1, y1, w + 2.5, rgba(0, 0, 0, 150));
-    p.line(x0, y0, x1, y1, w, rgb(250, 248, 240));
+    p.line(x0, y0, x1, y1, w, look.pointer);
     app.hits.push((r.inflate(6.0, 6.0), Hit::Knob(k)));
 }
 
@@ -188,7 +212,7 @@ fn header(app: &mut App, p: &mut Painter, w: f32) {
     // version, baseline-aligned just after the logo
     let base = crate::logo::HEADER_BASELINE;
     let vx = crate::logo::HEADER_END + 8.0;
-    p.text(Font::ArialBold, 14.0, concat!("v", env!("CARGO_PKG_VERSION")), vx, base - text::line_metrics(Font::ArialBold, 14.0).ascent, DIM);
+    p.text(Font::ArialBold, 14.0, concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR")), vx, base - text::line_metrics(Font::ArialBold, 14.0).ascent, DIM);
 
     // right side: (standalone) settings and power, then meters and global knobs
     let mut x = w - 16.0;
@@ -223,14 +247,35 @@ fn header(app: &mut App, p: &mut Painter, w: f32) {
     for i in (0..3).rev() {
         x -= 58.0;
         let r = Rect::new(x + 12.0, 7.0, 34.0, 34.0);
-        knob(app, p, r, Knob::Global(i), pk, KnobLook { pointer_to: 0.44, ticks: None, baked_shadow: false });
+        knob(app, p, r, Knob::Global(i), pk, KnobLook { pointer_to: 0.44, ticks: None, baked_shadow: false, pointer: rgb(250, 248, 240) });
         p.text_in(Font::ArialBold, 6.5, spec::GLOBALS[i].name, Rect::new(r.x - 14.0, r.bottom() + 2.0, r.w + 28.0, 12.0), 0.5, 0.5, DIM);
     }
     let sh = &app.shared;
     meter(p, meter_in, sh.meter_in.load(Ordering::Relaxed));
     meter(p, meter_l, sh.meter_l.load(Ordering::Relaxed));
     meter(p, meter_r, sh.meter_r.load(Ordering::Relaxed));
-    p.text_in(Font::ArialBold, 6.5, "IN", Rect::new(meter_in.x - 8.0, meter_in.bottom() + 1.0, 24.0, 10.0), 0.5, 0.5, DIM);
+    // the overload light comes on for overloads that can be heard, and goes out by itself
+    let (clips, top) = (sh.in_clips.load(Ordering::Relaxed), sh.in_peak.load(Ordering::Relaxed));
+    let label = Rect::new(meter_in.x - 11.0, meter_in.bottom() + 1.0, 30.0, 10.0);
+    if sh.in_over.load(Ordering::Relaxed) {
+        p.glow(label.inflate(6.0, 6.0), rgba(255, 50, 40, 120), rgba(255, 50, 40, 0), 0.0);
+        p.rrect(label, 3.0, rgb(225, 45, 35));
+        p.text_in(Font::ArialBold, 6.5, "CLIP", label, 0.5, 0.5, rgb(255, 255, 255));
+    } else {
+        p.text_in(Font::ArialBold, 6.5, "IN", label, 0.5, 0.5, DIM);
+    }
+    let area = Rect::new(meter_in.x - 11.0, meter_in.y - 4.0, 28.0, 58.0);
+    app.hits.push((area, Hit::MeterIn));
+    if hot(app, Hit::MeterIn) {
+        let db = if top > 1e-4 { format!("{:.1} dB", 20.0 * top.log10()) } else { "nothing yet".into() };
+        let lines = if clips > 0 {
+            [format!("Input overloaded {clips} times"), "Turn down the gain on your interface or your guitar. Click to start again".to_string()]
+        } else {
+            [format!("Loudest input: {db}"), "Click to start again. Aim for -12 to -6 dB at your hardest".to_string()]
+        };
+        let tw = lines.iter().map(|s| text::measure(Font::Semibold, 8.5, s)).fold(0.0f32, f32::max) + 24.0;
+        app.tip = Some((Rect::new((area.cx() - tw / 2.0).min(w - tw - 8.0), area.bottom() + 8.0, tw, 42.0), lines));
+    }
     p.text_in(Font::ArialBold, 6.5, "OUT", Rect::new(meter_l.x - 12.0, meter_l.bottom() + 1.0, 42.0, 10.0), 0.5, 0.5, DIM);
 
     // preset group centred between the logo and the global knobs
@@ -239,7 +284,8 @@ fn header(app: &mut App, p: &mut Painter, w: f32) {
     let pr = Rect::new(cx - 152.0, 17.0, 304.0, 32.0);
     p.rrect(pr, 6.0, if hot(app, Hit::PresetMenu) { rgb(41, 41, 44) } else { rgb(27, 27, 30) });
     p.rrect_stroke(pr, 6.0, 1.0, with_alpha(ACCENT, 110));
-    let name = format!("{}{}", app.preset_name, if app.dirty { " *" } else { "" });
+    let track = app.recorder().and_then(|r| r.selected()).map(|t| format!("TRACK {}  ·  ", t + 1)).unwrap_or_default();
+    let name = format!("{track}{}{}", app.preset_name, if app.dirty { " *" } else { "" });
     p.text_fit(Font::Bold, 10.5, &name, Rect::new(pr.x + 10.0, pr.y, pr.w - 34.0, pr.h), 0.5, TEXT);
     p.text_in(Font::Bold, 10.5, "▾", Rect::new(pr.right() - 26.0, pr.y, 20.0, pr.h), 0.5, 0.5, ACCENT);
     app.hits.push((pr, Hit::PresetMenu));
@@ -287,23 +333,26 @@ fn header(app: &mut App, p: &mut Painter, w: f32) {
             let s = if i == 1 {
                 let c = app.params.channel.value();
                 let ch = spec::CHANNELS[c.clamp(0, spec::LAST_CHANNEL) as usize];
-                // the selected head's own BRIGHT: the MYNA's selected channel's, none on the ORIOLE or the NIGHTJAR
+                // the selected head's own BRIGHT: the MYNA's selected channel's
                 let bright = if c == spec::MYNA_NORMAL {
                     app.params.myna_bright.value()
                 } else if c == spec::MYNA_OVERDRIVE {
                     app.params.myna_od_bright.value()
                 } else {
-                    !spec::is_oriole(c) && !spec::is_nightjar(c) && app.params.bright.value()
+                    app.params.bright.value()
                 };
+                let bright = if spec::head_of(c) == spec::HEAD_K800 { app.params.k800_bright.value() } else { bright };
                 if bright { format!("{ch} · BRIGHT") } else { ch.to_string() }
             } else if !app.params.cab_on.value() {
                 "BYPASSED".to_string()
             } else if app.params.channel.value() == spec::ACOUSTIC {
                 "MIC ONLY".to_string()
             } else {
-                spec::CAB_MODELS[app.params.cab_model.value().clamp(0, 3) as usize].to_string()
+                spec::CAB_MODELS[app.params.cab_model.value().clamp(0, 4) as usize].to_string()
             };
-            p.text_in(Font::Bold, 7.0, &s, sub, 0.5, 0.5, DIM);
+            // an electric amp with no speaker is easy to miss and hard to listen to
+            let warn = i == 2 && !app.params.cab_on.value() && app.params.channel.value() != spec::ACOUSTIC;
+            p.text_in(Font::Bold, 7.0, if warn { "OFF" } else { &s }, sub, 0.5, 0.5, if warn { WARN } else { DIM });
         }
         if i + 1 < PAGES.len() {
             p.text_in(Font::Bold, 12.0, "→", Rect::new(b.right(), b.y, gap, b.h), 0.5, 0.5, with_alpha(ACCENT, 120));
@@ -312,7 +361,7 @@ fn header(app: &mut App, p: &mut Painter, w: f32) {
     }
     let sr = app.shared.sample_rate.load(Ordering::Relaxed);
     let status = if let Some(a) = &app.audio {
-        if a.host.running() { format!("{}  ·  CPU {:.0}%", a.host.status(), app.shared.cpu.load(Ordering::Relaxed) * 100.0) } else { a.error.clone().unwrap_or_else(|| a.host.status()) }
+        if a.host.running() { format!("{} · {} samples · CPU {:.0}%", a.host.status(), app.shared.block_size.load(Ordering::Relaxed), app.shared.cpu.load(Ordering::Relaxed) * 100.0) } else { a.error.clone().unwrap_or_else(|| a.host.status()) }
     } else if sr > 0.0 {
         format!("{:.1} kHz · {} smp · CPU {:.0}%", sr / 1000.0, app.shared.block_size.load(Ordering::Relaxed), app.shared.cpu.load(Ordering::Relaxed) * 100.0)
     } else {
@@ -327,21 +376,25 @@ fn header(app: &mut App, p: &mut Painter, w: f32) {
 
 // ===================================================================== pedal pages
 
-const SLATE: Color = [42.0 / 255.0, 45.0 / 255.0, 50.0 / 255.0, 1.0];
-const INK: Color = [34.0 / 255.0, 36.0 / 255.0, 42.0 / 255.0, 225.0 / 255.0];
+const IRON_TOP: Color = [52.0 / 255.0, 44.0 / 255.0, 38.0 / 255.0, 1.0];
+const IRON_LOW: Color = [27.0 / 255.0, 22.0 / 255.0, 19.0 / 255.0, 1.0];
+/// What is printed on a pedal's lid: cream, or dark on the two light enamels.
+fn ink(id: &str) -> Color {
+    if matches!(id, "wah" | "delay") { rgba(34, 24, 14, 235) } else { rgba(240, 226, 194, 235) }
+}
 
-/// Accent colours matching the pastel enclosures.
+/// Accent colours matching the enamel of the enclosures.
 fn accent(id: &str) -> Color {
     match id {
-        "comp" => rgb(227, 180, 179),
-        "od" => rgb(173, 211, 196),
-        "dist" => rgb(152, 191, 213),
-        "fuzz" => rgb(222, 204, 153),
-        "doubler" => rgb(220, 180, 188),
-        "chorus" => rgb(157, 209, 205),
-        "phaser" => rgb(234, 174, 147),
-        "delay" => rgb(217, 204, 186),
-        _ => rgb(182, 174, 216),
+        "comp" => rgb(214, 92, 76),
+        "od" => rgb(86, 176, 130),
+        "octave" => rgb(104, 160, 214),
+        "wah" => rgb(224, 172, 62),
+        "doubler" => rgb(206, 96, 128),
+        "chorus" => rgb(70, 186, 178),
+        "phaser" => rgb(238, 132, 60),
+        "delay" => rgb(214, 192, 150),
+        _ => rgb(142, 130, 226),
     }
 }
 
@@ -429,14 +482,14 @@ fn pedal_page(app: &mut App, p: &mut Painter, area: Rect, post: bool) {
     let (title, subtitle) = if post {
         ("POST EFFECTS", "Stereo doubler, modulation, delay and reverb after the cab — delay and reverb tails ring out when switched off")
     } else {
-        ("PRE-AMP PEDALS", "Dynamics and drive in front of the amp — click a footswitch to engage, drag knobs (Shift = fine, double-click = reset)")
+        ("PRE-AMP PEDALS", "Dynamics, octave, wah and drive in front of the amp, played left to right — click a footswitch to engage, drag knobs (Shift = fine, double-click = reset)")
     };
     let lay = pedal_layout(specs, area);
     let s = lay.scale;
 
-    p.fill(area, SLATE);
-    p.text(Font::Semibold, 15.0, title, 30.0, area.y + 20.0, rgb(240, 242, 245));
-    p.text(Font::Regular, 9.0, subtitle, 33.0, area.y + 52.0, rgba(205, 210, 220, 150));
+    p.grad(area, 0.0, IRON_TOP, IRON_LOW);
+    p.text(Font::Semibold, 15.0, title, 30.0, area.y + 20.0, rgb(246, 236, 216));
+    p.text(Font::Regular, 9.0, subtitle, 33.0, area.y + 52.0, rgba(226, 212, 190, 160));
 
     // GPU soft shadows (light from the upper left: twice as far right as down), cached per layout:
     // the pedals with their ports on the slate, then knobs and footswitches on the pedal lids
@@ -504,7 +557,7 @@ fn pedal_page(app: &mut App, p: &mut Painter, area: Rect, post: bool) {
         for k in 0..sp.params.len() {
             let (cx, cy) = knob_center(sp, b, k);
             let kn = if post { Knob::Post(i, k) } else { Knob::Pre(i, k) };
-            knob(app, p, Rect::centered(cx, cy, ks, ks), kn, img, KnobLook { pointer_to: 0.44, ticks: None, baked_shadow: true });
+            knob(app, p, Rect::centered(cx, cy, ks, ks), kn, img, KnobLook { pointer_to: 0.44, ticks: None, baked_shadow: true, pointer: rgb(250, 248, 240) });
         }
 
         let fs_img = app.tex(&format!("footswitch_{}.png", sp.id));
@@ -516,9 +569,11 @@ fn pedal_page(app: &mut App, p: &mut Painter, area: Rect, post: bool) {
         led_glow(app, p, led_rect(sp, b, false), on, dot, None);
         if sp.has_tap {
             let tr = footswitch_rect(sp, b, true);
-            p.image(fs_img, if pressed(app, Hit::Tap) { tr.inflate(-2.0, -2.0) } else { tr });
-            app.hits.push((tr.inflate(10.0, 10.0), Hit::Tap));
-            let period = spec::delay_time_ms(fx.knobs[0].value()).max(1.0) as u128;
+            // the delay's tap sets its time, the wah's its sweep
+            let (tap, period) = if post { (Hit::Tap, spec::delay_time_ms(fx.knobs[0].value())) } else { (Hit::WahTap, 1000.0 / spec::wah_rate_hz(fx.knobs[2].value())) };
+            p.image(fs_img, if pressed(app, tap) { tr.inflate(-2.0, -2.0) } else { tr });
+            app.hits.push((tr.inflate(10.0, 10.0), tap));
+            let period = period.max(1.0) as u128;
             let blink = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() % period < 70).unwrap_or(false);
             led_glow(app, p, led_rect(sp, b, true), blink, dot, Some(rgb(120, 255, 150)));
         }
@@ -549,11 +604,20 @@ fn pedal_page(app: &mut App, p: &mut Painter, area: Rect, post: bool) {
             let uw = (b.w * 0.3).min(46.0 * s);
             p.rrect(Rect::new(b.cx() - uw / 2.0, cr.bottom() + 4.0 * s, uw, (3.0 * s).max(2.0)), 1.5 * s, accent(sp.id));
         }
+        // what the pedal's selector knob is on, which its pointer alone doesn't say
+        let k = match sp.id {
+            "octave" => 2,
+            "wah" => 1,
+            _ => continue,
+        };
+        let says = (sp.params[k].fmt)(app.params.pre[i].knobs[k].value());
+        p.text_in(Font::Semibold, (cs * 0.6).max(7.5), &says, Rect::new(cr.x, cr.bottom() + 10.0 * s, cr.w, cs * 1.4), 0.5, 0.5, if on { accent(sp.id) } else { rgba(245, 246, 248, 80) });
     }
 }
 
 /// Text printed on the lid: knob labels, the pedal name, ON/TAP.
 fn print(p: &mut Painter, sp: &EffectSpec, b: Rect, s: f32) {
+    let ink = ink(sp.id);
     let u = unit(b);
     let kf = (6.75 * s).max(5.6);
     let ks = knob_size(b);
@@ -562,7 +626,7 @@ fn print(p: &mut Painter, sp: &EffectSpec, b: Rect, s: f32) {
         let (cx, cy) = knob_center(sp, b, k);
         let width = text::measure(Font::Semibold, kf, ps.name);
         let top = cy + ks / 2.0 + (text::line_metrics(Font::Semibold, kf).height() - text::line_metrics(Font::Semibold, kf * 0.8).height()) / 2.0 + kf * 0.75;
-        p.text_spaced(Font::Semibold, kf * 0.8, ps.name, cx - width / 2.0, top, width, INK);
+        p.text_spaced(Font::Semibold, kf * 0.8, ps.name, cx - width / 2.0, top, width, ink);
     }
     let _ = u;
 
@@ -580,15 +644,15 @@ fn print(p: &mut Painter, sp: &EffectSpec, b: Rect, s: f32) {
     let lh = text::line_metrics(Font::Bold, nf).height() * 0.9;
     let mut ny = name_r.y + (name_r.h - lh * words.len() as f32) / 2.0;
     for (w, f) in words.iter().zip(&fonts) {
-        p.text_in(*f, nf, w, Rect::new(b.x, ny, b.w, lh), 0.5, 0.5, INK);
+        p.text_in(*f, nf, w, Rect::new(b.x, ny, b.w, lh), 0.5, 0.5, ink);
         ny += lh;
     }
 
     if sp.has_tap {
         let lf = (7.5 * s).max(6.0);
         let ly = b.y + b.h * 0.615;
-        p.text_in(Font::Bold, lf, "ON", Rect::new(b.x + b.w * 0.3 + 10.0 * s, ly - lf, 60.0, lf * 2.0), 0.0, 0.5, INK);
-        p.text_in(Font::Bold, lf, "TAP", Rect::new(b.x + b.w * 0.7 + 10.0 * s, ly - lf, 60.0, lf * 2.0), 0.0, 0.5, INK);
+        p.text_in(Font::Bold, lf, "ON", Rect::new(b.x + b.w * 0.3 + 10.0 * s, ly - lf, 60.0, lf * 2.0), 0.0, 0.5, ink);
+        p.text_in(Font::Bold, lf, "TAP", Rect::new(b.x + b.w * 0.7 + 10.0 * s, ly - lf, 60.0, lf * 2.0), 0.0, 0.5, ink);
     }
 }
 
@@ -623,88 +687,31 @@ fn layout_key(area: Rect, extra: u64) -> u64 {
 
 // ===================================================================== amp page
 
-fn tolex_box(app: &App, p: &mut Painter, r: Rect, scale: f32) {
-    box_shadow(p, r, 18.0, 160, 6.0, 10.0);
-    p.tile(app.tex("tolex.jpg"), r, scale, 18.0);
-    p.grad(r, 18.0, rgba(255, 255, 255, 50), rgba(0, 0, 0, 90));
-    p.rrect_stroke(r.inflate(-8.0, -8.0), 12.0, 1.5, with_alpha(ACCENT, 160));
-    for (cx, cy) in [(r.x, r.y), (r.right() - 30.0, r.y), (r.x, r.bottom() - 30.0), (r.right() - 30.0, r.bottom() - 30.0)] {
-        let c = Rect::new(cx, cy, 30.0, 30.0);
-        p.grad(c, 9.0, rgb(230, 230, 225), rgb(90, 90, 95));
-        p.ellipse(Rect::new(cx + 12.0, cy + 12.0, 6.0, 6.0), rgb(60, 60, 60));
-    }
-}
-
-// Control positions on the amp head as fractions of amp_head.png (the faceplate render from
-// concepts/rect_C_2.png, cut by tools/cut_amp.py, is plain: every control is drawn live, so they can sit
-// anywhere along the row).
-const AMP_KNOB_X: [f32; 7] = [0.2850, 0.3650, 0.4450, 0.5250, 0.6050, 0.6850, 0.7650];
-const AMP_ROW_Y: f32 = 0.4131;
-const AMP_KNOB_D: f32 = 0.056;
-const AMP_LED_D: f32 = 0.019;
-/// CLEAN, CRUNCH, LEAD on the left; BRIGHT and POWER on the right. (The ACOUSTIC channel has its own head,
-/// the WREN; LEAD II is retired into the MYNA, whose OVERDRIVE channel is the same circuit.)
-const AMP_CH_X: [f32; 3] = [0.070, 0.1475, 0.2250];
-/// The channel behind each of those LEDs.
-const AMP_CH_ORDER: [usize; 3] = [0, 1, 2];
-const AMP_BRIGHT_X: f32 = 0.855;
-const AMP_POWER_X: f32 = 0.920;
 /// Cabinet width relative to the head in the stack render.
 const AMP_CAB_W: f32 = 1.15;
 
-struct AmpLayout {
-    head: Rect,
-    cab: Rect,
+/// The stack's width on the page: as wide as fits, but never so big that the head's bottom edge (`rel` wide, `aspect` high
+/// to its width) goes off the page, as it would with the recorder open.
+fn stack_width(r: Rect, rel: f32, aspect: f32) -> f32 {
+    ((r.w - 100.0) / AMP_CAB_W).min(1400.0).max(600.0).min((r.h - 96.0 - 14.0) / (rel * aspect))
 }
 
-fn amp_layout(app: &App, r: Rect) -> AmpLayout {
-    let (hw0, hh0) = app.tex_size("amp_head.png");
-    let (cw0, ch0) = app.tex_size("amp_cab.png");
-    // the head as wide as fits (the cab is 15% wider), leaving room for the title above
-    let hw = ((r.w - 100.0) / AMP_CAB_W).min(1400.0).max(600.0);
-    let hh = hw * hh0 / hw0;
-    let head = Rect::new(r.x + (r.w - hw) / 2.0, r.y + 96.0, hw, hh);
-    let cw = hw * AMP_CAB_W;
-    let cab = Rect::new(r.x + (r.w - cw) / 2.0, head.bottom() - hh * 0.005, cw, cw * ch0 / cw0);
-    AmpLayout { head, cab }
-}
-
-/// A lit or unlit panel LED from the render; `glow` tints the lit lamp's bloom.
-fn amp_led(app: &App, p: &mut Painter, c: (f32, f32), d: f32, lit: Option<(&str, Color)>) {
-    let rr = Rect::centered(c.0, c.1, d, d);
-    match lit {
-        Some((img, glow)) => {
-            p.glow(rr.inflate(d * 1.4, d * 1.4), with_alpha(glow, 120), with_alpha(glow, 0), 0.15);
-            p.image(app.tex(img), rr);
-        }
-        None => p.image(app.tex("amp_led_off.png"), rr),
-    }
-}
-
-/// The amp page: the head that plays the current channel (the Onyx, the KESTREL K-800 when one of its
-/// inputs is the channel, the WREN on the acoustic channel, the ORIOLE on its CLEAN and DIRTY), and the selector
-/// between them.
+/// The amp page: the head that plays the current channel, and the selector between them.
 fn amp_page(app: &mut App, p: &mut Painter, r: Rect) {
     let head = spec::head_of(app.params.channel.value());
     match head {
         spec::HEAD_K800 => kestrel_page(app, p, r),
         spec::HEAD_WREN => wren_page(app, p, r),
-        spec::HEAD_ORIOLE => oriole_page(app, p, r),
-        spec::HEAD_MYNA => myna_page(app, p, r),
-        spec::HEAD_NIGHTJAR => nightjar_page(app, p, r),
-        _ => onyx_page(app, p, r),
+        _ => myna_page(app, p, r),
     }
     head_select(app, p, r, head);
 }
 
 /// The heads offered by the amp page's HEAD dropdown, in `spec::HEAD_*` order: (name, blurb, faceplate image).
-const HEADS: [(&str, &str, &str); 6] = [
-    ("ONYX", "Three tube channels (original design)", "amp_head.png"),
-    ("KESTREL K-800", "Lead head, Marshall JCM800 2203", "kestrel_head.png"),
-    ("WREN", "Acoustic guitar simulator (original design)", "wren_head.png"),
-    ("ORIOLE-100", "2-channel, Orange Rockerverb 100", "oriole_head.png"),
-    ("MYNA", "2-channel lead, Soldano SLO-100", "myna_head.png"),
-    ("NIGHTJAR", "Three-channel 100 W, EVH 5150III 6L6", "nightjar_head.png"),
+const HEADS: [(&str, &str, &str); 3] = [
+    ("MOLTEN", "2-channel lead, Soldano SLO-100", "myna_head.png"),
+    ("BLACKIRON", "Lead head, Marshall JCM800 2203", "kestrel_head.png"),
+    ("FLUX", "Acoustic guitar simulator (original design)", "wren_head.png"),
 ];
 
 /// A head's faceplate shrunk to fit `b` (aspect kept, centred), on a dark well.
@@ -714,39 +721,12 @@ fn head_thumb(app: &App, p: &mut Painter, b: Rect, img: &str) {
     let s = ((b.w - 4.0) / iw).min((b.h - 4.0) / ih);
     let head = Rect::new(b.cx() - iw * s / 2.0, b.cy() - ih * s / 2.0, iw * s, ih * s);
     p.image(app.tex(img), head);
-    if img == "amp_head.png" {
-        // the Onyx faceplate's knobs and lamps are drawn live on the page, not baked into the render
-        let at = |fx: f32| (head.x + head.w * fx, head.y + head.h * AMP_ROW_Y);
-        let (kd, ld) = (head.w * AMP_KNOB_D, head.w * AMP_LED_D);
-        let knob_t = app.tex("amp_knob.png");
-        for fx in AMP_KNOB_X {
-            let c = at(fx);
-            p.image(knob_t, Rect::centered(c.0, c.1, kd, kd));
-        }
-        for fx in AMP_CH_X.iter().chain([AMP_BRIGHT_X].iter()) {
-            amp_led(app, p, at(*fx), ld, None);
-        }
-        amp_led(app, p, at(AMP_CH_X[1]), ld, Some(("amp_led_red.png", rgb(255, 50, 40))));
-        amp_led(app, p, at(AMP_POWER_X), ld, Some(("amp_led_green.png", rgb(60, 255, 90))));
-    } else if img == "wren_head.png" {
+    if img == "wren_head.png" {
         // the WREN's knobs too
         let kd = head.w * W_KNOB_TEX_D;
         for i in 0..7 {
             p.image(app.tex(W_KNOB_IMG[i]), Rect::centered(head.x + head.w * W_KNOB_X[i], head.y + head.h * W_KNOB_Y[i], kd, kd));
         }
-    } else if img == "oriole_head.png" {
-        // the ORIOLE's panel is cleared too: its knobs and caps, toggles and lamp
-        for i in 0..10 {
-            let c = (head.x + head.w * O_KNOB_X[i], head.y + head.h * O_KNOB_Y[i]);
-            let kd = head.w * O_KNOB_TEX_D[i];
-            p.image(app.tex(O_KNOB_IMG[i]), Rect::centered(c.0, c.1, kd, kd));
-            let cd = head.w * O_CAP_D[i];
-            p.image(app.tex(O_CAP_IMG[i]), Rect::centered(c.0, c.1, cd, cd));
-        }
-        let put = |p: &mut Painter, img: &str, f: (f32, f32), d: f32| p.image(app.tex(img), Rect::centered(head.x + head.w * f.0, head.y + head.h * f.1, head.w * d, head.w * d));
-        put(p, "oriole_lamp_on.png", O_LAMP, O_LAMP_D);
-        put(p, "oriole_power.png", O_POWER, O_POWER_D);
-        put(p, "oriole_standby.png", O_STANDBY, O_STANDBY_D);
     } else if img == "myna_head.png" {
         // the MYNA's panel is cleared too: its knobs, toggles and lamp
         let at = |f: (f32, f32)| (head.x + head.w * f.0, head.y + head.h * f.1);
@@ -759,10 +739,6 @@ fn head_thumb(app: &App, p: &mut Painter, b: Rect, img: &str) {
             let (img, d) = if j == 2 { ("myna_lamp_on.png", M_LAMP_D) } else { (if j >= 3 { "myna_toggle_up.png" } else { "myna_toggle_down.png" }, M_TOGGLE_D) };
             put(p, img, at((*fx, M_ROW_Y)), d);
         }
-    } else if img == "nightjar_head.png" {
-        // the NIGHTJAR's knobs and print are in the render; light its LEAD channel's SELECT
-        let c = (head.x + head.w * N_SELECT_X[2], head.y + head.h * N_SELECT_Y);
-        p.image(app.tex("nightjar_select3.png"), Rect::centered(c.0, c.1, head.w * N_SELECT_D, head.w * N_SELECT_D));
     }
 }
 
@@ -800,10 +776,9 @@ fn head_select(app: &mut App, p: &mut Painter, r: Rect, cur: usize) {
     for (k, line) in notice.iter().enumerate() {
         p.text(Font::Regular, NOTICE_PT, line, m.x + 14.0, fy + 6.0 + k as f32 * NOTICE_LINE, rgba(205, 210, 220, 110));
     }
-    for (slot, &i) in spec::HEAD_ORDER.iter().enumerate() {
-        let (name, blurb, img) = HEADS[i];
+    for (i, &(name, blurb, img)) in HEADS.iter().enumerate() {
         let hit = Hit::AmpModel(i as u8);
-        let ir = Rect::new(m.x + 4.0, m.y + 4.0 + slot as f32 * row, m.w - 8.0, row);
+        let ir = Rect::new(m.x + 4.0, m.y + 4.0 + i as f32 * row, m.w - 8.0, row);
         if i == cur {
             p.rrect(ir, 5.0, rgb(44, 44, 48));
             p.rrect_stroke(ir, 5.0, 1.0, with_alpha(ACCENT, 70));
@@ -823,7 +798,7 @@ fn head_select(app: &mut App, p: &mut Painter, r: Rect, cur: usize) {
 }
 
 /// The legal notice at the foot of the HEAD dropdown: the real amps the heads are based on are named only to describe them.
-pub(crate) const TRADEMARK_NOTICE: &str = "Marshall, JCM800, Orange, Rockerverb, Soldano, SLO-100, EVH and 5150III are trademarks or registered trademarks of their respective owners (e.g. Boutique Amps Distribution for Soldano and SLO-100). They are named only to identify the amps whose sound was studied. Jwala is not affiliated with or endorsed by them.";
+pub(crate) const TRADEMARK_NOTICE: &str = "Marshall, JCM800, Soldano and SLO-100 are trademarks or registered trademarks of their respective owners (e.g. Boutique Amps Distribution for Soldano and SLO-100). They are named only to identify the amps whose sound was studied. Tube Foundry is not affiliated with or endorsed by them.";
 const NOTICE_PT: f32 = 7.0;
 const NOTICE_LINE: f32 = 11.0;
 
@@ -845,135 +820,14 @@ fn wrap_lines(font: Font, pt: f32, s: &str, width: f32) -> Vec<String> {
     lines
 }
 
-fn onyx_page(app: &mut App, p: &mut Painter, r: Rect) {
-    const PRINT: Color = [232.0 / 255.0, 230.0 / 255.0, 222.0 / 255.0, 0.92];
-    let l = amp_layout(app, r);
-    let (head, cab) = (l.head, l.cab);
-    let hw = head.w;
-    let at = |fx: f32, fy: f32| (head.x + head.w * fx, head.y + head.h * fy);
-
-    p.fill(r, SLATE);
-    p.text(Font::Semibold, 15.0, "AMPLIFIER", 30.0, r.y + 20.0, rgb(240, 242, 245));
-    p.text(Font::Regular, 9.0, "ONYX: three tube channels, an original design with a Marshall-style tone stack — click a channel LED to switch, drag knobs (Shift = fine, double-click = reset)", 33.0, r.y + 52.0, rgba(205, 210, 220, 150));
-
-    // GPU soft shadows like the pedal pages: the stack on the slate, then the knobs and LEDs on the faceplate
-    let u = hw / 1.6;
-    let key = layout_key(r, 7);
-    let (head_t, cab_t) = (app.tex("amp_head.png"), app.tex("amp_cab.png"));
-    p.shadow(
-        2,
-        key,
-        [
-            ShadowTerm { dx: u * 0.012, dy: u * 0.006, blur: u * 0.01, strength: 0.6 },
-            ShadowTerm { dx: u * 0.07, dy: u * 0.035, blur: u * 0.05, strength: 0.5 },
-            ShadowTerm { dx: u * 0.16, dy: u * 0.08, blur: u * 0.16, strength: 0.4 },
-        ],
-        |op| {
-            op.image(cab_t, cab);
-            op.image(head_t, head);
-        },
-        None,
-    );
-    p.image(cab_t, cab);
-    p.image(head_t, head);
-
-    let kd = hw * AMP_KNOB_D;
-    let ld = hw * AMP_LED_D;
-    let knob_t = app.tex("amp_knob.png");
-    let parts = |op: &mut Painter| {
-        for fx in AMP_KNOB_X {
-            let c = at(fx, AMP_ROW_Y);
-            op.image(knob_t, Rect::centered(c.0, c.1, kd, kd));
-        }
-        for fx in AMP_CH_X.iter().chain([AMP_BRIGHT_X, AMP_POWER_X].iter()) {
-            let c = at(*fx, AMP_ROW_Y);
-            op.ellipse(Rect::centered(c.0, c.1, ld * 1.1, ld * 1.1), [0.0, 0.0, 0.0, 1.0]);
-        }
-    };
-    let face = |op: &mut Painter| op.image(head_t, head);
-    p.shadow(
-        3,
-        key,
-        [
-            ShadowTerm { dx: kd * 0.05, dy: kd * 0.025, blur: kd * 0.04, strength: 0.7 },
-            ShadowTerm { dx: kd * 0.2, dy: kd * 0.1, blur: kd * 0.12, strength: 0.55 },
-            ShadowTerm { dx: kd * 0.4, dy: kd * 0.2, blur: kd * 0.3, strength: 0.35 },
-        ],
-        parts,
-        Some(&face),
-    );
-
-    // printing on the faceplate: labels above the controls, white like the real thing
-    let lf = (hw / 150.0).clamp(6.0, 9.5);
-    let label_y = head.y + head.h * AMP_ROW_Y - kd * 0.5 - lf * 2.6;
-    let label = |p: &mut Painter, x: f32, s: &str| p.text_in(Font::ArialBold, lf, s, Rect::new(x - 60.0, label_y, 120.0, lf * 2.0), 0.5, 0.5, PRINT);
-
-    // seven knobs with scale ticks
-    for (i, fx) in AMP_KNOB_X.iter().enumerate() {
-        let c = at(*fx, AMP_ROW_Y);
-        knob(app, p, Rect::centered(c.0, c.1, kd, kd), Knob::Amp(i), knob_t, KnobLook { pointer_to: 0.44, ticks: Some(with_alpha(PRINT, 150)), baked_shadow: true });
-        label(p, c.0, spec::AMP_KNOB_NAMES_SHORT[i]);
-    }
-
-    // channel LEDs: lit = the active channel
-    let ch = app.params.channel.value();
-    let lit = [
-        ("amp_led_green.png", rgb(60, 230, 110)),
-        ("amp_led_red.png", rgb(255, 170, 40)),
-        ("amp_led_red.png", rgb(255, 50, 40)),
-        ("amp_led_green.png", rgb(90, 180, 255)), // ACOUSTIC: on the WREN
-        ("amp_led_red.png", rgb(255, 60, 150)),
-    ];
-    for (fx, &i) in AMP_CH_X.iter().zip(AMP_CH_ORDER.iter()) {
-        let c = at(*fx, AMP_ROW_Y);
-        let on = ch == i as i32;
-        amp_led(app, p, c, ld, on.then_some(lit[i]));
-        if on && i == 1 {
-            // crunch is amber: warm the red lamp's core
-            p.ellipse(Rect::centered(c.0, c.1, ld * 0.55, ld * 0.55), rgba(255, 190, 70, 210));
-        }
-        p.text_in(Font::ArialBold, lf * 0.82, spec::CHANNELS[i], Rect::new(c.0 - 40.0, c.1 + ld * 0.8, 80.0, lf * 2.0), 0.5, 0.5, PRINT);
-        let hit = Rect::centered(c.0, c.1 + ld * 0.6, (hw * 0.04).max(ld * 2.2), ld * 3.2);
-        if hot(app, Hit::Channel(i as u8)) {
-            p.ellipse_stroke(Rect::centered(c.0, c.1, ld * 1.7, ld * 1.7), 1.2, with_alpha(PRINT, 120));
-        }
-        app.hits.push((hit, Hit::Channel(i as u8)));
-    }
-    let c0 = at(AMP_CH_X[0], AMP_ROW_Y);
-    let c3 = at(AMP_CH_X[2], AMP_ROW_Y);
-    p.text_in(Font::ArialBold, lf, "CHANNEL", Rect::new(c0.0, label_y, c3.0 - c0.0, lf * 2.0), 0.5, 0.5, PRINT);
-
-    // bright
-    let bright = app.params.bright.value();
-    let c = at(AMP_BRIGHT_X, AMP_ROW_Y);
-    amp_led(app, p, c, ld, bright.then_some(("amp_led_red.png", rgb(255, 50, 40))));
-    p.text_in(Font::ArialBold, lf * 0.82, "BRIGHT", Rect::new(c.0 - 40.0, c.1 + ld * 0.8, 80.0, lf * 2.0), 0.5, 0.5, PRINT);
-    if hot(app, Hit::Bright) {
-        p.ellipse_stroke(Rect::centered(c.0, c.1, ld * 1.7, ld * 1.7), 1.2, with_alpha(PRINT, 120));
-    }
-    app.hits.push((Rect::centered(c.0, c.1 + ld * 0.6, ld * 1.8, ld * 3.2), Hit::Bright));
-
-    // power: the audio switch in the standalone; always lit in a plugin, where the host runs audio
-    let on = app.audio.is_none() || app.audio_running();
-    let c = at(AMP_POWER_X, AMP_ROW_Y);
-    amp_led(app, p, c, ld, on.then_some(("amp_led_green.png", rgb(60, 230, 110))));
-    p.text_in(Font::ArialBold, lf * 0.82, "POWER", Rect::new(c.0 - 40.0, c.1 + ld * 0.8, 80.0, lf * 2.0), 0.5, 0.5, PRINT);
-    if app.audio.is_some() {
-        if hot(app, Hit::Power) {
-            p.ellipse_stroke(Rect::centered(c.0, c.1, ld * 1.7, ld * 1.7), 1.2, with_alpha(PRINT, 120));
-        }
-        app.hits.push((Rect::centered(c.0, c.1 + ld * 0.6, ld * 1.8, ld * 3.2), Hit::Power));
-    }
-}
-
 // ------------------------------------------------------------------ KESTREL K-800
 
 // The faceplate is the concept render itself (tools/gen_kestrel_panel.py, cut by tools/cut_kestrel.py), with
 // every knob, jack, toggle and the jewel as drawn; the page only adds what moves. Positions are fractions of
 // kestrel_head.png, as printed by tools/cut_kestrel.py.
-/// PRESENCE BASS MIDDLE TREBLE MASTER PREAMP VOLUME.
+/// PRESENCE BASS MIDDLE TREBLE MASTER PREAMP: the six a 2203 has.
 /// Each knob's pivot: the centre of its skirt and of its printed scale (tools/kestrel_scale.py).
-const K_KNOB_X: [f32; 7] = [0.2883, 0.3584, 0.4249, 0.4926, 0.5585, 0.6225, 0.6875];
+const K_KNOB_X: [f32; 6] = [0.2883, 0.3584, 0.4249, 0.4926, 0.5585, 0.6225];
 const K_KNOB_Y: f32 = 0.7125;
 const K_KNOB_D: f32 = 0.0557;
 const K_JACK_HIGH: (f32, f32) = (0.1053, 0.7494);
@@ -992,15 +846,10 @@ const K_JACK_D: f32 = 0.0135;
 /// The head's width relative to the Onyx head's (it is a taller box).
 const K_WIDTH: f32 = 0.9;
 
-/// The knob under each of the seven knobs: VOLUME is the rig's OUTPUT level.
-fn k800_knob(i: usize) -> Knob {
-    if i < spec::K800_KNOBS.len() { Knob::Amp(spec::K800_KNOBS[i].0) } else { Knob::Global(2) }
-}
-
 fn kestrel_page(app: &mut App, p: &mut Painter, r: Rect) {
     let (kw0, kh0) = app.tex_size("kestrel_head.png");
     let (cw0, ch0) = app.tex_size("amp_cab.png");
-    let hw = ((r.w - 100.0) / AMP_CAB_W).min(1400.0).max(600.0);
+    let hw = stack_width(r, K_WIDTH, kh0 / kw0);
     let kw = hw * K_WIDTH;
     let head = Rect::new(r.x + (r.w - kw) / 2.0, r.y + 96.0, kw, kw * kh0 / kw0);
     let cw = hw * AMP_CAB_W;
@@ -1008,13 +857,13 @@ fn kestrel_page(app: &mut App, p: &mut Painter, r: Rect) {
     let at = |f: (f32, f32)| (head.x + head.w * f.0, head.y + head.h * f.1);
     let patch = |b: [f32; 4]| Rect::new(head.x + head.w * b[0], head.y + head.h * b[1], head.w * (b[2] - b[0]), head.h * (b[3] - b[1]));
 
-    p.fill(r, SLATE);
-    p.text(Font::Semibold, 15.0, "AMPLIFIER", 30.0, r.y + 20.0, rgb(240, 242, 245));
-    p.text(Font::Regular, 9.0, "KESTREL K-800: a 100 W single-channel master-volume lead head based on the Marshall JCM800 2203 — click a jack for the HIGH or LOW input, drag knobs (Shift = fine, double-click = reset)", 33.0, r.y + 52.0, rgba(205, 210, 220, 150));
+    p.grad(r, 0.0, IRON_TOP, IRON_LOW);
+    p.text(Font::Semibold, 15.0, "AMPLIFIER", 30.0, r.y + 20.0, rgb(246, 236, 216));
+    p.text(Font::Regular, 9.0, "BLACKIRON, based on the Marshall JCM800 2203: PREAMP is the gain, MASTER pushes the power amp — click a jack for the HIGH or LOW input", 33.0, r.y + 52.0, rgba(226, 212, 190, 160));
 
     let u = kw / 1.6;
     let key = layout_key(r, 8);
-    let (head_t, cab_t) = (app.tex("kestrel_head.png"), app.tex("amp_cab.png"));
+    let (head_t, cab_t) = (app.tex("kestrel_head.png"), app.tex("kestrel_cab.png"));
     p.shadow(
         2,
         key,
@@ -1036,7 +885,7 @@ fn kestrel_page(app: &mut App, p: &mut Painter, r: Rect) {
     // the knobs are the render's own; a pointer shows where each is set
     let kd = kw * K_KNOB_D;
     for (i, fx) in K_KNOB_X.iter().enumerate() {
-        let k = k800_knob(i);
+        let k = Knob::Amp(spec::K800_KNOBS[i].0);
         let c = at((*fx, K_KNOB_Y));
         let v = app.params.knob(k).value();
         let ang = (-150.0 + 300.0 * v - 90.0f32).to_radians();
@@ -1073,13 +922,13 @@ fn kestrel_page(app: &mut App, p: &mut Painter, r: Rect) {
 
     // BRIGHT: the render has the mini toggle up (on), the patch down
     let c = at(K_BRIGHT);
-    if !app.params.bright.value() {
+    if !app.params.k800_bright.value() {
         p.image(app.tex("kestrel_bright_off.png"), patch(K_BRIGHT_PATCH));
     }
-    if hot(app, Hit::Bright) {
+    if hot(app, Hit::KBright) {
         ring(p, c, jd * 2.6);
     }
-    app.hits.push((Rect::centered(c.0, c.1, jd * 2.6, jd * 2.6), Hit::Bright));
+    app.hits.push((Rect::centered(c.0, c.1, jd * 2.6, jd * 2.6), Hit::KBright));
 
     // STANDBY (the big black toggle) and POWER (the chrome one): the render has both up, the patches down
     if app.params.standby.value() {
@@ -1117,23 +966,18 @@ fn kestrel_page(app: &mut App, p: &mut Painter, r: Rect) {
 /// BODY BASS MID TREBLE AIR RESO LEVEL, each where it stands in the render.
 const W_KNOB_X: [f32; 7] = [0.2685, 0.3401, 0.4123, 0.4851, 0.5583, 0.6298, 0.7042];
 const W_KNOB_Y: [f32; 7] = [0.8072, 0.8072, 0.8079, 0.8085, 0.8098, 0.8111, 0.8118];
-/// DECAY (a brass toggle), ATTACK and DYNAMIC (small push buttons), left of the knobs.
-const W_SWITCH_X: [f32; 3] = [0.0950, 0.1457, 0.2046];
+/// DECAY, a brass toggle left of the knobs.
+const W_DECAY_X: f32 = 0.1500;
 /// BRIGHT, a brass toggle between the knobs and the lamp.
 const W_BRIGHT_X: f32 = 0.7783;
 const W_ROW_Y: f32 = 0.8092;
-/// The labels' centre, and the printed ring-and-dot above each button.
+/// The labels' centre.
 const W_LABEL_Y: f32 = 0.7025;
-const W_DOT_Y: f32 = 0.7490;
 /// Fractions of the head's width (tools/cut_wren_knob.py): a knob's cap and skirt (for its shadow), its sprite with
-/// the printed ticks, the turning faces, a button's sprite and the ring-and-dot's.
+/// the printed ticks, and the turning faces.
 const W_KNOB_D: f32 = 0.0460;
 const W_KNOB_TEX_D: f32 = 0.0836;
 const W_CAP_D: [f32; 7] = [0.0393, 0.0399, 0.0393, 0.0386, 0.0386, 0.0393, 0.0386];
-const W_BUTTON_D: f32 = 0.0507;
-/// A button itself within its sprite (for its shadow).
-const W_BUTTON_FACE_D: f32 = 0.0240;
-const W_DOT_D: f32 = 0.0114;
 const W_KNOB_IMG: [&str; 7] = ["wren_knob0.png", "wren_knob1.png", "wren_knob2.png", "wren_knob3.png", "wren_knob4.png", "wren_knob5.png", "wren_knob6.png"];
 const W_CAP_IMG: [&str; 7] = ["wren_cap0.png", "wren_cap1.png", "wren_cap2.png", "wren_cap3.png", "wren_cap4.png", "wren_cap5.png", "wren_cap6.png"];
 const W_LAMP: (f32, f32) = (0.8613, 0.7981);
@@ -1152,7 +996,7 @@ fn wren_page(app: &mut App, p: &mut Painter, r: Rect) {
     const PRINT: Color = [58.0 / 255.0, 52.0 / 255.0, 46.0 / 255.0, 0.92];
     let (ww0, wh0) = app.tex_size("wren_head.png");
     let (cw0, ch0) = app.tex_size("wren_cab.png");
-    let hw = ((r.w - 100.0) / AMP_CAB_W).min(1400.0).max(600.0);
+    let hw = stack_width(r, W_WIDTH, wh0 / ww0);
     let ww = hw * W_WIDTH;
     let head = Rect::new(r.x + (r.w - ww) / 2.0, r.y + 96.0, ww, ww * wh0 / ww0);
     let cw = hw * AMP_CAB_W;
@@ -1160,11 +1004,11 @@ fn wren_page(app: &mut App, p: &mut Painter, r: Rect) {
     let at = |fx: f32, fy: f32| (head.x + head.w * fx, head.y + head.h * fy);
     let patch = |b: [f32; 4]| Rect::new(head.x + head.w * b[0], head.y + head.h * b[1], head.w * (b[2] - b[0]), head.h * (b[3] - b[1]));
 
-    p.fill(r, SLATE);
-    p.text(Font::Semibold, 15.0, "AMPLIFIER", 30.0, r.y + 20.0, rgb(240, 242, 245));
-    p.text(Font::Regular, 9.0, "WREN: an original acoustic simulator, not based on a real amp; it turns a magnetic-pickup DI into a miked acoustic guitar — drag knobs (Shift = fine, double-click = reset), flip the toggles", 33.0, r.y + 52.0, rgba(205, 210, 220, 150));
+    p.grad(r, 0.0, IRON_TOP, IRON_LOW);
+    p.text(Font::Semibold, 15.0, "AMPLIFIER", 30.0, r.y + 20.0, rgb(246, 236, 216));
+    p.text(Font::Regular, 9.0, "FLUX, an original design: turns an electric guitar into a miked acoustic — DECAY shortens the ring, BRIGHT adds bite", 33.0, r.y + 52.0, rgba(226, 212, 190, 160));
 
-    // GPU soft shadows like the Onyx page: the stack on the slate, then the knobs on the panel
+    // GPU soft shadows like the KESTREL page: the stack on the slate, then the knobs on the panel
     let u = ww / 1.6;
     let key = layout_key(r, 9);
     let (head_t, cab_t) = (app.tex("wren_head.png"), app.tex("wren_cab.png"));
@@ -1191,11 +1035,6 @@ fn wren_page(app: &mut App, p: &mut Painter, r: Rect) {
             let c = at(W_KNOB_X[i], W_KNOB_Y[i]);
             let d = ww * W_KNOB_D;
             op.ellipse(Rect::centered(c.0 + d * 0.04, c.1 - d * 0.05, d, d), [0.0, 0.0, 0.0, 1.0]);
-        }
-        for fx in [W_SWITCH_X[1], W_SWITCH_X[2]] {
-            let c = at(fx, W_ROW_Y);
-            let d = ww * W_BUTTON_FACE_D;
-            op.ellipse(Rect::centered(c.0, c.1, d, d), [0.0, 0.0, 0.0, 1.0]);
         }
     };
     let face = |op: &mut Painter| op.image(head_t, head);
@@ -1227,8 +1066,7 @@ fn wren_page(app: &mut App, p: &mut Painter, r: Rect) {
         label(p, c.0, spec::ACOUSTIC_KNOB_NAMES[i]);
     }
 
-    // DECAY and BRIGHT: the brass toggle render (tools/cut_wren_toggle.py), bat up when on. ATTACK and DYNAMIC: the
-    // concept's clear button, glowing white when on
+    // DECAY and BRIGHT: the brass toggle render (tools/cut_wren_toggle.py), bat up when on
     let ring = |p: &mut Painter, c: (f32, f32), d: f32| p.ellipse_stroke(Rect::centered(c.0, c.1, d, d), 1.4, with_alpha(PRINT, 140));
     let nut = ww * W_TOGGLE_D;
     let sd = nut / 1.25;
@@ -1237,24 +1075,13 @@ fn wren_page(app: &mut App, p: &mut Painter, r: Rect) {
         let s = nut / W_TOGGLE_NUT;
         p.image(if on { t_up } else { t_down }, Rect::centered(c.0, c.1, s, s));
     };
-    let sw = [app.params.decay.value(), app.params.attack.value(), app.params.dynamic.value()];
-    for (i, fx) in W_SWITCH_X.iter().enumerate() {
-        let c = at(*fx, W_ROW_Y);
-        if i == 0 {
-            toggle(p, c, sw[i]);
-        } else {
-            let dc = at(*fx, W_DOT_Y);
-            let (dd, bd) = (ww * W_DOT_D, ww * W_BUTTON_D);
-            p.image(app.tex("wren_dot.png"), Rect::centered(dc.0, dc.1, dd, dd));
-            let img = app.tex(if sw[i] { "wren_button_on.png" } else { "wren_button_off.png" });
-            p.image(img, Rect::centered(c.0, c.1, bd, bd));
-        }
-        label(p, c.0, spec::ACOUSTIC_SWITCHES[i]);
-        if hot(app, Hit::Acoustic(i as u8)) {
-            ring(p, c, sd * 2.4);
-        }
-        app.hits.push((Rect::centered(c.0, c.1, sd * 2.4, sd * 2.4), Hit::Acoustic(i as u8)));
+    let c = at(W_DECAY_X, W_ROW_Y);
+    toggle(p, c, app.params.decay.value());
+    label(p, c.0, "DECAY");
+    if hot(app, Hit::Decay) {
+        ring(p, c, sd * 2.4);
     }
+    app.hits.push((Rect::centered(c.0, c.1, sd * 2.4, sd * 2.4), Hit::Decay));
     let c = at(W_BRIGHT_X, W_ROW_Y);
     toggle(p, c, app.params.bright.value());
     label(p, c.0, "BRIGHT");
@@ -1278,193 +1105,6 @@ fn wren_page(app: &mut App, p: &mut Painter, r: Rect) {
             ring(p, lc, lr.w);
         }
         app.hits.push((lr, Hit::Power));
-    }
-}
-
-// ------------------------------------------------------------------ ORIOLE
-
-// The ORIOLE: a two-channel 100 W head with spring reverb (dsp::amp_oriole). The faceplate is the concept render
-// (concepts/oriole_G_clean_1403_1503.png) with its panel cleared and the logo kept; tools/cut_oriole.py cuts it
-// and the controls, and prints these positions as fractions of oriole_head.png.
-/// Clean VOLUME TREBLE BASS, dirty GAIN BASS MIDDLE TREBLE VOLUME, ATTENUATOR, REVERB (`spec::oriole` order).
-const O_KNOB_X: [f32; 10] = [0.0902, 0.1611, 0.2304, 0.3864, 0.4590, 0.5290, 0.5893, 0.6519, 0.7134, 0.9135];
-const O_KNOB_Y: [f32; 10] = [0.6488, 0.6504, 0.6519, 0.6446, 0.6446, 0.6433, 0.6446, 0.6446, 0.6506, 0.6493];
-/// A knob's sprite (the knob, and the soft shadow it casts on the panel as the concept has it) and its turning face,
-/// as fractions of the head's width.
-const O_KNOB_TEX_D: [f32; 10] = [0.0859, 0.0859, 0.0859, 0.0859, 0.0859, 0.0859, 0.0859, 0.0859, 0.0859, 0.0969];
-/// A knob with its skirt (its hit area).
-const O_KNOB_D: [f32; 10] = [0.0396, 0.0396, 0.0396, 0.0336, 0.0336, 0.0336, 0.0336, 0.0336, 0.0336, 0.0430];
-/// The printed scale round each knob: eleven ticks, 0 to 10, centred on the knob as a whole, from O_SCALE_R out,
-/// short and long (0, 5 and 10). Fractions of the head's width.
-const O_SCALE_X: [f32; 10] = [0.0963, 0.1672, 0.2359, 0.3881, 0.4601, 0.5301, 0.5893, 0.6514, 0.7128, 0.9075];
-const O_SCALE_Y: [f32; 10] = [0.6419, 0.6435, 0.6450, 0.6419, 0.6419, 0.6405, 0.6433, 0.6433, 0.6421, 0.6424];
-const O_SCALE_R: [f32; 10] = [0.0271, 0.0271, 0.0268, 0.0223, 0.0226, 0.0226, 0.0230, 0.0235, 0.0272, 0.0328];
-const O_TICK: [(f32, f32); 10] = [
-    (0.0030, 0.0054), (0.0030, 0.0054), (0.0030, 0.0054), (0.0024, 0.0043), (0.0024, 0.0043),
-    (0.0024, 0.0043), (0.0024, 0.0043), (0.0024, 0.0043), (0.0024, 0.0043), (0.0033, 0.0059),
-];
-const O_CAP_D: [f32; 10] = [0.0319, 0.0319, 0.0319, 0.0259, 0.0259, 0.0259, 0.0259, 0.0259, 0.0259, 0.0352];
-const O_KNOB_IMG: [&str; 10] = [
-    "oriole_knob0.png", "oriole_knob1.png", "oriole_knob2.png", "oriole_knob3.png", "oriole_knob4.png",
-    "oriole_knob5.png", "oriole_knob6.png", "oriole_knob7.png", "oriole_knob8.png", "oriole_knob9.png",
-];
-const O_CAP_IMG: [&str; 10] = [
-    "oriole_cap0.png", "oriole_cap1.png", "oriole_cap2.png", "oriole_cap3.png", "oriole_cap4.png",
-    "oriole_cap5.png", "oriole_cap6.png", "oriole_cap7.png", "oriole_cap8.png", "oriole_cap9.png",
-];
-const O_KNOB_NAMES: [&str; 10] = ["VOLUME", "TREBLE", "BASS", "GAIN", "BASS", "MIDDLE", "TREBLE", "VOLUME", "ATTENUATOR", "REVERB"];
-/// The jewel lamp (POWER), the slot toggle (CLEAN up / DIRTY down) and the bat toggle (HALF / STANDBY / FULL):
-/// centres, and their square sprites' widths.
-const O_LAMP: (f32, f32) = (0.3056, 0.6446);
-const O_LAMP_D: f32 = 0.0452;
-const O_POWER: (f32, f32) = (0.7654, 0.6446);
-const O_POWER_D: f32 = 0.0485;
-const O_STANDBY: (f32, f32) = (0.8153, 0.6446);
-const O_STANDBY_D: f32 = 0.0385;
-/// The knob names' row and the CLEAN / DIRTY headings' row.
-const O_LABEL_Y: f32 = 0.5372;
-const O_GROUP_Y: f32 = 0.4986;
-/// The head's width relative to the Onyx head's.
-const O_WIDTH: f32 = 0.92;
-
-fn oriole_page(app: &mut App, p: &mut Painter, r: Rect) {
-    const PRINT: Color = [18.0 / 255.0, 14.0 / 255.0, 10.0 / 255.0, 0.9];
-    let (ow0, oh0) = app.tex_size("oriole_head.png");
-    let (cw0, ch0) = app.tex_size("amp_cab.png");
-    let hw = ((r.w - 100.0) / AMP_CAB_W).min(1400.0).max(600.0);
-    let ow = hw * O_WIDTH;
-    let head = Rect::new(r.x + (r.w - ow) / 2.0, r.y + 96.0, ow, ow * oh0 / ow0);
-    let cw = hw * AMP_CAB_W;
-    let cab = Rect::new(r.x + (r.w - cw) / 2.0, head.bottom() - head.h * 0.004, cw, cw * ch0 / cw0);
-    let at = |f: (f32, f32)| (head.x + head.w * f.0, head.y + head.h * f.1);
-
-    p.fill(r, SLATE);
-    p.text(Font::Semibold, 15.0, "AMPLIFIER", 30.0, r.y + 20.0, rgb(240, 242, 245));
-    p.text(Font::Regular, 9.0, "ORIOLE-100: a two-channel 100 W head with spring reverb, based on the Orange Rockerverb 100 — flip the slot toggle for CLEAN or DIRTY, drag knobs (Shift = fine, double-click = reset)", 33.0, r.y + 52.0, rgba(205, 210, 220, 150));
-
-    let u = ow / 1.6;
-    let key = layout_key(r, 11);
-    let (head_t, cab_t) = (app.tex("oriole_head.png"), app.tex("amp_cab.png"));
-    p.shadow(
-        2,
-        key,
-        [
-            ShadowTerm { dx: u * 0.012, dy: u * 0.006, blur: u * 0.01, strength: 0.6 },
-            ShadowTerm { dx: u * 0.07, dy: u * 0.035, blur: u * 0.05, strength: 0.5 },
-            ShadowTerm { dx: u * 0.16, dy: u * 0.08, blur: u * 0.16, strength: 0.4 },
-        ],
-        |op| {
-            op.image(cab_t, cab);
-            op.image(head_t, head);
-        },
-        None,
-    );
-    p.image(cab_t, cab);
-    p.image(head_t, head);
-
-    // printing on the panel: black on the saffron, names above the knobs and the channel headings above them
-    let lf = (ow / 150.0).clamp(6.0, 9.5);
-    let row = |p: &mut Painter, x: f32, w: f32, fy: f32, s: &str, pt: f32| {
-        p.text_in(Font::ArialBold, pt, s, Rect::new(x - w / 2.0, head.y + head.h * fy - pt, w, pt * 2.0), 0.5, 0.5, PRINT)
-    };
-    let label = |p: &mut Painter, x: f32, s: &str| row(p, x, 120.0, O_LABEL_Y, s, lf);
-    let group = |p: &mut Painter, a: usize, b: usize, s: &str| {
-        let (x0, x1) = (head.x + head.w * O_KNOB_X[a], head.x + head.w * O_KNOB_X[b]);
-        let y = head.y + head.h * O_GROUP_Y;
-        let tw = s.len() as f32 * lf * 1.1 + lf * 2.0;
-        let mid = (x0 + x1) / 2.0;
-        p.line(x0, y, mid - tw / 2.0, y, 1.2, PRINT);
-        p.line(mid + tw / 2.0, y, x1, y, 1.2, PRINT);
-        row(p, mid, tw, O_GROUP_Y, s, lf * 1.1);
-    };
-    group(p, 0, 2, "CLEAN");
-    group(p, 3, 7, "DIRTY");
-
-    // the printed scales, under the knobs and their shadows
-    for i in 0..10 {
-        let (sx, sy) = at((O_SCALE_X[i], O_SCALE_Y[i]));
-        let r0 = ow * O_SCALE_R[i];
-        let w = (ow * 0.0011).max(1.1);
-        for t in 0..11 {
-            let a = (-150.0 + 30.0 * t as f32).to_radians();
-            let len = ow * if t % 5 == 0 { O_TICK[i].1 } else { O_TICK[i].0 };
-            let (sn, cs) = (a.sin(), -a.cos());
-            p.line(sx + sn * r0, sy + cs * r0, sx + sn * (r0 + len), sy + cs * (r0 + len), w, PRINT);
-        }
-    }
-
-    // the render's knobs: body and skirt stay put, the face with its pointer turns
-    let ring = |p: &mut Painter, c: (f32, f32), d: f32| p.ellipse_stroke(Rect::centered(c.0, c.1, d, d), 1.4, rgba(30, 20, 10, 150));
-    for i in 0..10 {
-        let c = at((O_KNOB_X[i], O_KNOB_Y[i]));
-        let kd = ow * O_KNOB_TEX_D[i];
-        p.image(app.tex(O_KNOB_IMG[i]), Rect::centered(c.0, c.1, kd, kd));
-        let k = Knob::Oriole(i);
-        let v = app.params.knob(k).value();
-        let d = ow * O_CAP_D[i];
-        p.image_rotated(app.tex(O_CAP_IMG[i]), Rect::centered(c.0, c.1, d, d), (-150.0 + 300.0 * v).to_radians());
-        let hit = ow * O_KNOB_D[i];
-        if hot(app, Hit::Knob(k)) {
-            ring(p, c, hit * 1.05);
-        }
-        app.hits.push((Rect::centered(c.0, c.1, hit, hit).inflate(6.0, 6.0), Hit::Knob(k)));
-        if i == spec::oriole::ATTENUATOR {
-            row(p, c.0, 120.0, O_LABEL_Y, O_KNOB_NAMES[i], lf * 0.85);
-        } else {
-            label(p, c.0, O_KNOB_NAMES[i]);
-        }
-    }
-
-    // CLEAN / DIRTY: the slot toggle, up for CLEAN
-    let dirty = app.params.channel.value() == spec::ORIOLE_DIRTY;
-    let c = at(O_POWER);
-    let d = ow * O_POWER_D;
-    p.image(app.tex(if dirty { "oriole_power_down.png" } else { "oriole_power.png" }), Rect::centered(c.0, c.1, d, d));
-    p.text_in(Font::ArialBold, lf, "CLEAN", Rect::new(c.0 - 30.0, c.1 - d * 0.5 - lf * 1.8, 60.0, lf * 2.0), 0.5, 0.5, PRINT);
-    p.text_in(Font::ArialBold, lf, "DIRTY", Rect::new(c.0 - 30.0, c.1 + d * 0.5 - lf * 0.2, 60.0, lf * 2.0), 0.5, 0.5, PRINT);
-    let to = if dirty { spec::ORIOLE_CLEAN } else { spec::ORIOLE_DIRTY } as u8;
-    if hot(app, Hit::Channel(to)) {
-        ring(p, c, d * 0.9);
-    }
-    app.hits.push((Rect::centered(c.0, c.1, d * 0.8, d), Hit::Channel(to)));
-
-    // HALF / STANDBY / FULL: the bat toggle left, centre (end-on) or right
-    let c = at(O_STANDBY);
-    let d = ow * O_STANDBY_D;
-    let img = if app.params.standby.value() {
-        "oriole_standby_mid.png"
-    } else if app.params.half_power.value() {
-        "oriole_standby_left.png"
-    } else {
-        "oriole_standby.png"
-    };
-    p.image(app.tex(img), Rect::centered(c.0, c.1, d, d));
-    label(p, c.0, "STANDBY");
-    let fy = c.1 + d * 0.5 - lf * 0.2;
-    p.text_in(Font::ArialBold, lf * 0.85, "HALF", Rect::new(c.0 - d * 0.55 - 20.0, fy, 40.0, lf * 2.0), 0.5, 0.5, PRINT);
-    p.text_in(Font::ArialBold, lf * 0.85, "FULL", Rect::new(c.0 + d * 0.55 - 20.0, fy, 40.0, lf * 2.0), 0.5, 0.5, PRINT);
-    for (j, mode) in [2u8, 1, 0].into_iter().enumerate() {
-        let zr = Rect::new((c.0 - d * 0.6) + j as f32 * d * 0.4, c.1 - d * 0.5, d * 0.4, d);
-        if hot(app, Hit::PowerMode(mode)) {
-            ring(p, c, d * 1.1);
-        }
-        app.hits.push((zr, Hit::PowerMode(mode)));
-    }
-
-    // POWER: the jewel lit (with a glow) while audio runs
-    let on = app.audio.is_none() || app.audio_running();
-    let c = at(O_LAMP);
-    let d = ow * O_LAMP_D;
-    if on {
-        p.glow(Rect::centered(c.0, c.1, d * 1.8, d * 1.8), rgba(255, 250, 230, 110), rgba(255, 240, 200, 0), 0.2);
-    }
-    p.image(app.tex(if on { "oriole_lamp_on.png" } else { "oriole_lamp_off.png" }), Rect::centered(c.0, c.1, d, d));
-    label(p, c.0, "POWER");
-    if app.audio.is_some() {
-        if hot(app, Hit::Power) {
-            ring(p, c, d * 0.95);
-        }
-        app.hits.push((Rect::centered(c.0, c.1, d * 0.9, d * 0.9), Hit::Power));
     }
 }
 
@@ -1507,16 +1147,16 @@ fn myna_page(app: &mut App, p: &mut Painter, r: Rect) {
     const PRINT: Color = [16.0 / 255.0, 16.0 / 255.0, 18.0 / 255.0, 0.9];
     let (mw0, mh0) = app.tex_size("myna_head.png");
     let (cw0, ch0) = app.tex_size("amp_cab.png");
-    let hw = ((r.w - 100.0) / AMP_CAB_W).min(1400.0).max(600.0);
+    let hw = stack_width(r, M_WIDTH, mh0 / mw0);
     let mw = hw * M_WIDTH;
     let head = Rect::new(r.x + (r.w - mw) / 2.0, r.y + 96.0, mw, mw * mh0 / mw0);
     let cw = hw * AMP_CAB_W;
     let cab = Rect::new(r.x + (r.w - cw) / 2.0, head.bottom() - head.h * 0.004, cw, cw * ch0 / cw0);
     let at = |f: (f32, f32)| (head.x + head.w * f.0, head.y + head.h * f.1);
 
-    p.fill(r, SLATE);
-    p.text(Font::Semibold, 15.0, "AMPLIFIER", 30.0, r.y + 20.0, rgb(240, 242, 245));
-    p.text(Font::Regular, 9.0, "MYNA: a two-channel 100 W lead head based on the Soldano SLO-100 — flip the slot toggle for NORMAL or OVERDRIVE, drag knobs (Shift = fine, double-click = reset)", 33.0, r.y + 52.0, rgba(205, 210, 220, 150));
+    p.grad(r, 0.0, IRON_TOP, IRON_LOW);
+    p.text(Font::Semibold, 15.0, "AMPLIFIER", 30.0, r.y + 20.0, rgb(246, 236, 216));
+    p.text(Font::Regular, 9.0, "MOLTEN, based on the Soldano SLO-100: GAIN is the preamp drive, VOLUME and MASTER the level — flip the slot toggle for NORMAL or OVERDRIVE", 33.0, r.y + 52.0, rgba(226, 212, 190, 160));
 
     let u = mw / 1.6;
     let key = layout_key(r, 12);
@@ -1656,163 +1296,36 @@ fn myna_page(app: &mut App, p: &mut Painter, r: Rect) {
     }
 }
 
-// ------------------------------------------------------------------ NIGHTJAR
-
-// The NIGHTJAR: a three-channel 100 W head in the 5150III family (dsp::amp_nightjar). The faceplate is the concept render
-// (concepts/nightjar_panel_F_final.png: panel concept F, gloss black with a racing stripe), whose panel already carries the knobs and all the print; tools/cut_nightjar.py paints
-// out the knobs' pointers and darkens the SELECT lamps, cuts the sprites the page draws over it, and prints these
-// positions as fractions of nightjar_head.png.
-/// The knobs, channel by channel: GAIN LOW MID HIGH VOLUME PRESENCE (`spec::nightjar::idx` order).
-const N_KNOB_X: [f32; 18] = [0.0713, 0.1054, 0.1404, 0.1753, 0.2097, 0.2445, 0.3202, 0.3549, 0.3899, 0.4243, 0.4595, 0.4951, 0.5698, 0.6042, 0.6388, 0.6733, 0.7084, 0.7434];
-const N_KNOB_Y: [f32; 18] = [0.8319, 0.8307, 0.8300, 0.8316, 0.8299, 0.8322, 0.8302, 0.8314, 0.8340, 0.8309, 0.8331, 0.8302, 0.8321, 0.8337, 0.8307, 0.8322, 0.8330, 0.8325];
-/// The pointer sprite (a square as wide as a knob with its skirt), and a knob's hit area, as fractions of the head's width.
-const N_KNOB_TEX_D: f32 = 0.0431;
-const N_KNOB_D: f32 = 0.0343;
-/// Each channel's SELECT button (lit sprites `nightjar_select1..3.png`).
-const N_SELECT_X: [f32; 3] = [0.2788, 0.5277, 0.7765];
-const N_SELECT_Y: f32 = 0.8305;
-const N_SELECT_D: f32 = 0.0265;
-/// The STANDBY rocker, the POWER switch (a hit area only) and the pilot lamp.
-const N_STANDBY: (f32, f32) = (0.8739, 0.8331);
-const N_STANDBY_D: f32 = 0.0420;
-const N_POWER: (f32, f32) = (0.8197, 0.8577);
-const N_POWER_D: f32 = 0.0277;
-const N_LAMP: (f32, f32) = (0.8720, 0.8978);
-const N_LAMP_D: f32 = 0.0155;
-/// The SELECT lamps' colours, for their glow.
-const N_SELECT_GLOW: [Color; 3] = [[0.2, 1.0, 0.35, 1.0], [0.25, 0.45, 1.0, 1.0], [1.0, 0.2, 0.15, 1.0]];
-/// The head's width relative to the Onyx head's.
-const N_WIDTH: f32 = 0.96;
-
-fn nightjar_page(app: &mut App, p: &mut Painter, r: Rect) {
-    let (nw0, nh0) = app.tex_size("nightjar_head.png");
-    let (cw0, ch0) = app.tex_size("amp_cab.png");
-    let hw = ((r.w - 100.0) / AMP_CAB_W).min(1400.0).max(600.0);
-    let nw = hw * N_WIDTH;
-    let head = Rect::new(r.x + (r.w - nw) / 2.0, r.y + 96.0, nw, nw * nh0 / nw0);
-    let cw = hw * AMP_CAB_W;
-    let cab = Rect::new(r.x + (r.w - cw) / 2.0, head.bottom() - head.h * 0.004, cw, cw * ch0 / cw0);
-    let at = |f: (f32, f32)| (head.x + head.w * f.0, head.y + head.h * f.1);
-
-    p.fill(r, SLATE);
-    p.text(Font::Semibold, 15.0, "AMPLIFIER", 30.0, r.y + 20.0, rgb(240, 242, 245));
-    p.text(Font::Regular, 9.0, "NIGHTJAR: a three-channel 100 W head based on the EVH 5150III 100W 6L6 — press SELECT for a channel, drag knobs (Shift = fine, double-click = reset)", 33.0, r.y + 52.0, rgba(205, 210, 220, 150));
-
-    let u = nw / 1.6;
-    let key = layout_key(r, 13);
-    let (head_t, cab_t) = (app.tex("nightjar_head.png"), app.tex("amp_cab.png"));
-    p.shadow(
-        2,
-        key,
-        [
-            ShadowTerm { dx: u * 0.012, dy: u * 0.006, blur: u * 0.01, strength: 0.6 },
-            ShadowTerm { dx: u * 0.07, dy: u * 0.035, blur: u * 0.05, strength: 0.5 },
-            ShadowTerm { dx: u * 0.16, dy: u * 0.08, blur: u * 0.16, strength: 0.4 },
-        ],
-        |op| {
-            op.image(cab_t, cab);
-            op.image(head_t, head);
-        },
-        None,
-    );
-    p.image(cab_t, cab);
-    p.image(head_t, head);
-
-    // the knobs are the render's; the pointer turns on each cap
-    let ring = |p: &mut Painter, c: (f32, f32), d: f32| p.ellipse_stroke(Rect::centered(c.0, c.1, d, d), 1.4, rgba(230, 230, 236, 120));
-    let kd = nw * N_KNOB_TEX_D;
-    for i in 0..18 {
-        let c = at((N_KNOB_X[i], N_KNOB_Y[i]));
-        let k = Knob::Nightjar(i);
-        let v = app.params.knob(k).value();
-        p.image_rotated(app.tex("nightjar_pointer.png"), Rect::centered(c.0, c.1, kd, kd), (-150.0 + 300.0 * v).to_radians());
-        let hit = nw * N_KNOB_D;
-        if hot(app, Hit::Knob(k)) {
-            ring(p, c, hit * 1.08);
-        }
-        app.hits.push((Rect::centered(c.0, c.1, hit, hit).inflate(4.0, 6.0), Hit::Knob(k)));
-    }
-
-    // SELECT: the selected channel's lamp lit
-    let cur = app.params.channel.value();
-    let sd = nw * N_SELECT_D;
-    for g in 0..3 {
-        let c = at((N_SELECT_X[g], N_SELECT_Y));
-        let ch = spec::NIGHTJAR_CLEAN + g as i32;
-        if cur == ch {
-            let gl = N_SELECT_GLOW[g];
-            p.glow(Rect::centered(c.0, c.1, sd * 2.2, sd * 2.2), with_alpha(gl, 90), with_alpha(gl, 0), 0.2);
-            p.image(app.tex(["nightjar_select1.png", "nightjar_select2.png", "nightjar_select3.png"][g]), Rect::centered(c.0, c.1, sd, sd));
-        }
-        let h = Hit::Channel(ch as u8);
-        if hot(app, h) {
-            ring(p, c, sd * 1.15);
-        }
-        app.hits.push((Rect::centered(c.0, c.1, sd, sd), h));
-    }
-
-    // STANDBY: rocked up to play (as the render has it), down for standby
-    let c = at(N_STANDBY);
-    let d = nw * N_STANDBY_D;
-    if app.params.standby.value() {
-        p.image(app.tex("nightjar_standby_down.png"), Rect::centered(c.0, c.1, d, d));
-    }
-    if hot(app, Hit::Standby) {
-        ring(p, c, d * 1.0);
-    }
-    app.hits.push((Rect::centered(c.0, c.1, d * 0.65, d), Hit::Standby));
-
-    // POWER and the pilot lamp: lit (with a glow) while audio runs
-    let on = app.audio.is_none() || app.audio_running();
-    let c = at(N_LAMP);
-    let d = nw * N_LAMP_D;
-    if on {
-        p.glow(Rect::centered(c.0, c.1, d * 2.6, d * 2.6), rgba(255, 40, 30, 110), rgba(255, 40, 30, 0), 0.2);
-    } else {
-        p.image(app.tex("nightjar_lamp_off.png"), Rect::centered(c.0, c.1, d, d));
-    }
-    if app.audio.is_some() {
-        let c = at(N_POWER);
-        let d = nw * N_POWER_D;
-        if hot(app, Hit::Power) {
-            ring(p, c, d * 1.1);
-        }
-        app.hits.push((Rect::centered(c.0, c.1, d, d), Hit::Power));
-    }
-}
-
 // ===================================================================== cab page
 
 /// One cabinet graphic per speaker model, all cut from the same 4x12 render (tools/cut_cab.py) so they share one
 /// pixel scale: the miked speaker's centre is in cab_412.png pixels of that image.
 struct CabArt {
     img: &'static str,
-    spk: (f32, f32),
+    /// The speakers' centres, in the order `cab.SPEAKER` counts them.
+    spk: &'static [(f32, f32)],
 }
-/// 4x12 V30, 2x12 Alnico, 1x12 Open, USER IR (shown as the 4x12). The miked speaker is the top right one where
+const SPK_412: &[(f32, f32)] = &[(968.0, 403.0), (363.0, 403.0), (965.0, 941.0), (363.0, 941.0)];
+/// 4x12 V30, 2x12 Alnico, 1x12 Open, USER IR and 4x12 Closed (shown as the 4x12). The first speaker is the top right one where
 /// there are two columns, as in the concept.
-const CAB_ART: [CabArt; 4] = [
-    CabArt { img: "cab_412.png", spk: (964.0, 391.0) },
-    CabArt { img: "cab_212.png", spk: (964.0, 391.0) },
-    CabArt { img: "cab_112.png", spk: (358.0, 391.0) },
-    CabArt { img: "cab_412.png", spk: (964.0, 391.0) },
+const CAB_ART: [CabArt; 5] = [
+    CabArt { img: "cab_412.png", spk: SPK_412 },
+    CabArt { img: "cab_212.png", spk: &[(967.0, 403.0), (364.0, 403.0)] },
+    CabArt { img: "cab_112.png", spk: &[(358.0, 391.0)] },
+    CabArt { img: "cab_412.png", spk: SPK_412 },
+    CabArt { img: "cab_412_closed.png", spk: SPK_412 },
 ];
 /// Cone radius in those pixels, and the 4x12's width (which sets the scale).
 const CAB_SPK_R: f32 = 181.6;
 const CAB_412_W: f32 = 1332.0;
-// The mic's head centre and tail (where the stand clamps on) as fractions of cab_mic.png (measured by
-// tools/cut_cab.py on concepts/cab412_A2mic_1_clone.png).
-const MIC_HEAD: (f32, f32) = (0.19, 0.5);
-const MIC_TAIL: (f32, f32) = (0.97, 0.55);
-/// Mic width relative to the 4x12 at DISTANCE 0, as in the concept.
-const MIC_W: f32 = 0.195;
-
 struct CabLayout {
     /// Where the 4x12 would stand: it sets the scale, and the smaller cabs stand centred on the same floor in it.
     slot: Rect,
     bx: Rect,
     panel: Rect,
-    spk: (f32, f32),
+    /// The centres of the speakers the two mics are on, and every speaker's.
+    spk: [(f32, f32); 2],
+    all: Vec<(f32, f32)>,
     spk_r: f32,
     img: &'static str,
 }
@@ -1828,70 +1341,129 @@ fn cab_layout(app: &App, r: Rect) -> CabLayout {
     let total = w + gap + pw;
     let (x0, y0) = (r.x + (r.w - total) / 2.0, r.y + 96.0);
     let slot = Rect::new(x0, y0, w, h);
-    let art = &CAB_ART[app.params.cab_model.value().clamp(0, 3) as usize];
+    let art = &CAB_ART[app.params.cab_model.value().clamp(0, 4) as usize];
     let k = w / CAB_412_W;
     let (aw, ah) = app.tex_size(art.img);
     let (bw, bh) = (aw * k, ah * k);
     let bx = Rect::new(slot.cx() - bw / 2.0, slot.bottom() - bh, bw, bh);
+    let at: Vec<(f32, f32)> = art.spk.iter().map(|s| (bx.x + s.0 * k, bx.y + s.1 * k)).collect();
     CabLayout {
         slot,
         bx,
         panel: Rect::new(slot.right() + gap, y0, pw, h),
-        spk: (bx.x + art.spk.0 * k, bx.y + art.spk.1 * k),
+        spk: std::array::from_fn(|t| at[app.params.cab_speaker[t].value().max(0) as usize % at.len()]),
+        all: at,
         spk_r: CAB_SPK_R * k,
         img: art.img,
     }
 }
 
-/// Mic position for a drag to `x`: the dust cap at the speaker's centre, the cone towards the middle of the cab.
+/// The knobs (`spec::CAB_KNOBS`) of the mic the panel is on: position, distance, angle.
+pub fn mic_knobs(tab: u8) -> [usize; 3] {
+    use spec::cab as c;
+    if tab == 1 { [c::POS2, c::DISTANCE2, c::ANGLE2] } else { [c::POS, c::DISTANCE, c::ANGLE] }
+}
+
+/// Which side a mic stands on: MIC 1 the left, MIC 2 the right.
+fn mic_side(tab: u8) -> f32 {
+    if tab == 1 { 1.0 } else { -1.0 }
+}
+
+/// Mic position for a drag to `x`: the dust cap at the speaker's centre, out to the cone on the mic's own side.
 pub fn mic_value(app: &App, x: f32) -> Option<f32> {
-    let (w, h) = app.size();
-    let l = cab_layout(app, Rect::new(0.0, HEADER, w, h - HEADER));
-    Some(((l.spk.0 - x) / (l.spk_r * 0.92)).clamp(0.0, 1.0))
+    let (body, sc) = dock::page_view(app);
+    let (l, x) = (cab_layout(app, body), x / sc);
+    let t = app.mic_tab & 1;
+    Some(((x - l.spk[t as usize].0) * mic_side(t) / (l.spk_r * 0.92)).clamp(0.0, 1.0))
 }
 
-/// The mic image for the current MIC POS and DISTANCE: the head on the speaker, further mics drawn smaller.
-fn mic_rect(app: &App, l: &CabLayout, pos: f32, dist: f32) -> Rect {
-    let (mw0, mh0) = app.tex_size("cab_mic.png");
-    let mw = l.slot.w * MIC_W * (1.0 - 0.22 * dist);
-    let mh = mw * mh0 / mw0;
-    let head = (l.spk.0 - pos * l.spk_r * 0.92, l.spk.1);
-    Rect::new(head.0 - mw * MIC_HEAD.0, head.1 - mh * MIC_HEAD.1, mw, mh)
+/// Pixels per centimetre in the mic and stand renders (tools/mics.py).
+const MIC_PX: f32 = 27.0;
+
+/// One mic as drawn: its render, where that goes, and where its stand's boom meets it.
+struct MicView {
+    img: &'static str,
+    rect: Rect,
+    head: (f32, f32),
+    boom: (f32, f32),
+    side: f32,
+    /// Layout pixels per centimetre for the stand, and for the mic, which grows as it comes away from the cab.
+    k: f32,
+    scale: f32,
+    cm: f32,
 }
 
-/// Boom from the mic's tail down to a knuckle right of the cab, then the pole and tripod on the floor.
-fn mic_stand(op: &mut Painter, l: &CabLayout, mic: Rect, shadow: bool) {
-    let tail = (mic.x + mic.w * MIC_TAIL.0, mic.y + mic.h * MIC_TAIL.1);
+fn mic_view(app: &App, l: &CabLayout, t: u8) -> MicView {
+    let v = |i: usize| app.params.cab[i].value();
+    let kn = mic_knobs(t);
+    let kind = if t == 0 { app.params.mic1.value() } else { app.params.mic2.value() - 1 }.clamp(0, 4) as usize;
+    let turn = (spec::mic_deg(v(kn[2])) / 30.0).round().clamp(0.0, 2.0) as usize;
+    let (side, cm) = (mic_side(t), spec::mic_cm(v(kn[1])));
+    let art = &super::mic_art::MICS[kind][t as usize & 1][turn];
+    let k = l.slot.w / 60.0;
+    let scale = k * (1.0 + 0.28 * cm / 64.0);
+    let s = l.spk[t as usize & 1];
+    let head = (s.0 + side * v(kn[0]) * l.spk_r * 0.92, s.1);
+    let u = scale / MIC_PX;
+    let at = |p: (f32, f32)| (head.0 + (p.0 - art.head.0) * u, head.1 + (p.1 - art.head.1) * u);
+    let o = at((0.0, 0.0));
+    MicView { img: art.img, rect: Rect::new(o.0, o.1, art.size.0 * u, art.size.1 * u), head, boom: at(art.boom), side, k, scale, cm }
+}
+
+/// A length of the stand's satin black tube between two points: lines of light and shade along it, lit from the upper left.
+fn stand_tube(op: &mut Painter, a: (f32, f32), b: (f32, f32), w: f32) {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len = (dx * dx + dy * dy).sqrt().max(1e-3);
+    // the side of the tube that faces the light
+    let (mut nx, mut ny) = (-dy / len, dx / len);
+    if nx * -0.8 + ny * -0.6 < 0.0 {
+        (nx, ny) = (-nx, -ny);
+    }
+    let mut strip = |off: f32, width: f32, c: Color| {
+        let (ox, oy) = (nx * off * w, ny * off * w);
+        op.line(a.0 + ox, a.1 + oy, b.0 + ox, b.1 + oy, width * w, c);
+    };
+    strip(0.0, 1.0, rgb(13, 13, 15));
+    strip(0.06, 0.74, rgb(25, 25, 28));
+    strip(0.14, 0.46, rgb(40, 40, 44));
+    strip(0.20, 0.24, rgb(74, 75, 80));
+    strip(0.22, 0.09, rgb(128, 130, 136));
+    strip(-0.40, 0.07, rgb(44, 45, 50));
+}
+
+/// The stand at the cab's side (tripod, pole, clutch and boom), then the mic on it.
+fn draw_mic(app: &App, op: &mut Painter, l: &CabLayout, m: &MicView) {
+    use super::mic_art::{BASE, JOINT};
+    let edge = if m.side > 0.0 { l.bx.right() } else { l.bx.x };
     let s = l.slot.w / 666.0;
-    let floor = l.bx.bottom() + 6.0 * s;
-    // on the shorter cabs the knuckle stays well above the floor
-    let knuckle = (l.bx.right() + 56.0 * s, (l.spk.1 + 210.0 * s).min(floor - 90.0 * s));
-    let pole = (knuckle.0, floor - 16.0 * s);
-    let (dark, lit) = if shadow { ([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]) } else { (rgb(20, 20, 23), rgba(255, 255, 255, 34)) };
-    let legs = [(-56.0, 14.0), (50.0, 18.0), (6.0, 8.0)];
-    for (dx, dy) in legs {
-        op.line(pole.0, pole.1, pole.0 + dx * s, floor + dy * s, 5.0 * s, dark);
-    }
-    op.line(knuckle.0, knuckle.1, pole.0, pole.1, 7.0 * s, dark);
-    op.line(tail.0, tail.1, knuckle.0, knuckle.1, 6.0 * s, dark);
-    if !shadow {
-        op.line(knuckle.0 - 2.0 * s, knuckle.1, pole.0 - 2.0 * s, pole.1, 1.5 * s, lit);
-        op.line(tail.0, tail.1 - 2.0 * s, knuckle.0, knuckle.1 - 2.0 * s, 1.5 * s, lit);
-    }
-    op.ellipse(Rect::centered(knuckle.0, knuckle.1, 16.0 * s, 16.0 * s), dark);
-    op.ellipse(Rect::centered(tail.0, tail.1, 11.0 * s, 11.0 * s), dark);
-    if !shadow {
-        op.ellipse(Rect::centered(knuckle.0 - 2.0 * s, knuckle.1 - 2.0 * s, 6.0 * s, 6.0 * s), rgba(255, 255, 255, 40));
-    }
+    let floor = l.bx.bottom() + 12.0 * s;
+    let x = edge + m.side * 52.0 * s;
+    // on the shorter cabs the clutch stays well above the floor
+    let joint = (x, (m.boom.1 + 125.0 * s).min(floor - 120.0 * s));
+    let put = |op: &mut Painter, art: &super::mic_art::Art, at: (f32, f32), k: f32| {
+        let u = k / MIC_PX;
+        op.image(app.tex(art.img), Rect::new(at.0 - art.head.0 * u, at.1 - art.head.1 * u, art.size.0 * u, art.size.1 * u));
+    };
+    let kb = m.k * 0.62;
+    let top = floor - (BASE.boom.1 - BASE.head.1) * kb / MIC_PX;
+    stand_tube(op, (x, top + 2.0), joint, 1.7 * kb);
+    put(op, &BASE, (x, top), kb);
+    // the boom runs on a little past the clutch
+    let (dx, dy) = (joint.0 - m.boom.0, joint.1 - m.boom.1);
+    let len = (dx * dx + dy * dy).sqrt().max(1.0);
+    let end = (joint.0 + dx / len * 34.0 * s, joint.1 + dy / len * 34.0 * s);
+    stand_tube(op, m.boom, end, 1.25 * m.k);
+    put(op, &JOINT[(m.side > 0.0) as usize], joint, m.k * 0.9);
+    op.image(app.tex(m.img), m.rect);
 }
 
 fn cab_page(app: &mut App, p: &mut Painter, r: Rect) {
     let l = cab_layout(app, r);
     let (bx, panel) = (l.bx, l.panel);
-    let model = app.params.cab_model.value().clamp(0, 3) as u64;
-    p.fill(r, SLATE);
-    p.text(Font::Semibold, 15.0, "CABINET", 30.0, r.y + 20.0, rgb(240, 242, 245));
-    p.text(Font::Regular, 9.0, "Speaker model, mic and room — drag the mic across the speaker (dust cap to cone), or load your own IR", 33.0, r.y + 52.0, rgba(205, 210, 220, 150));
+    let model = app.params.cab_model.value().clamp(0, 4) as u64;
+    p.grad(r, 0.0, IRON_TOP, IRON_LOW);
+    p.text(Font::Semibold, 15.0, "CABINET", 30.0, r.y + 20.0, rgb(246, 236, 216));
+    p.text(Font::Regular, 9.0, "Drag a mic from the dust cap out to the cone, or click a speaker to move the selected mic to it", 33.0, r.y + 52.0, rgba(226, 212, 190, 160));
 
     // GPU soft shadows like the amp page: the cab on the slate, then the mic and its stand on the cab
     let u = l.slot.w / 1.6;
@@ -1909,78 +1481,130 @@ fn cab_page(app: &mut App, p: &mut Painter, r: Rect) {
     );
     p.image(cab_t, bx);
 
-    // the mic: drag across the speaker from the dust cap (centre) to the cone
-    let (pos, dist) = (app.params.cab[0].value(), app.params.cab[1].value());
-    let mic = mic_rect(app, &l, pos, dist);
-    let mic_t = app.tex("cab_mic.png");
-    let md = mic.h;
-    let mic_key = layout_key(r, 12 + (model << 4)) ^ ((pos * 4096.0) as u64) << 1 ^ ((dist * 4096.0) as u64) << 14;
-    p.shadow(
-        5,
-        mic_key,
-        [
-            ShadowTerm { dx: md * 0.06, dy: md * 0.1, blur: md * 0.05, strength: 0.6 },
-            ShadowTerm { dx: md * 0.2, dy: md * 0.3, blur: md * 0.16, strength: 0.45 },
-            ShadowTerm { dx: md * 0.4, dy: md * 0.6, blur: md * 0.4, strength: 0.3 },
-        ],
-        |op| {
-            mic_stand(op, &l, mic, true);
-            op.image(mic_t, mic);
-        },
-        None,
-    );
-    mic_stand(p, &l, mic, false);
-    p.image(mic_t, mic);
-    if hot(app, Hit::Mic) || pressed(app, Hit::Mic) {
-        let head = Rect::centered(mic.x + mic.w * MIC_HEAD.0, mic.y + mic.h * MIC_HEAD.1, mic.h * 1.05, mic.h * 1.05);
-        p.ellipse_stroke(head, 2.0, with_alpha(ACCENT, 180));
+    // a click on another speaker moves the mics to it
+    if model != 3 {
+        for (i, c) in l.all.iter().enumerate() {
+            let r = Rect::centered(c.0, c.1, l.spk_r * 2.0, l.spk_r * 2.0);
+            if l.all.len() > 1 && hot(app, Hit::Speaker(i as u8)) {
+                p.ellipse_stroke(r, 2.0, with_alpha(ACCENT, 90));
+            }
+            app.hits.push((r, Hit::Speaker(i as u8)));
+        }
     }
-    let lbl = format!("MIC  {} · {}", (spec::CAB_KNOBS[0].fmt)(pos), (spec::CAB_KNOBS[1].fmt)(dist));
-    p.text_in(Font::Bold, 8.5, &lbl, Rect::new(l.slot.x, bx.bottom() + 40.0, l.slot.w, 20.0), 0.5, 0.5, ACCENT);
-    // grab the mic itself, or anywhere along the speaker's row
-    app.hits.push((mic, Hit::Mic));
-    app.hits.push((Rect::new(l.spk.0 - l.spk_r, l.spk.1 - mic.h / 2.0 - 10.0, l.spk_r * 1.3, mic.h + 20.0), Hit::Mic));
 
+    // the mics, one from each side: drag one across its speaker from the dust cap (centre) out to the cone
+    let two = app.params.mic2.value() > 0 && model != 3;
+    let tab = app.mic_tab & 1;
+    let mk = mic_knobs(tab);
+    let shown: Vec<u8> = (0..2u8).filter(|&t| t == 0 || two).collect();
+    let views: Vec<MicView> = shown.iter().map(|&t| mic_view(app, &l, t)).collect();
+    for (&t, m) in shown.iter().zip(&views) {
+        let mut key = layout_key(r, 12 + (model << 4) + ((t as u64) << 8));
+        for v in [m.head.0, m.head.1, m.scale, m.rect.w] {
+            key = (key ^ v.to_bits() as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        // the light comes from the upper left; the further off the grille, the longer and softer the shadow
+        let d = m.k * (1.0 + 0.22 * m.cm);
+        p.shadow(
+            if t == 0 { 5 } else { 7 },
+            key,
+            [
+                ShadowTerm { dx: d * 0.5, dy: d * 0.6, blur: d * 0.35, strength: 0.6 },
+                ShadowTerm { dx: d * 1.1, dy: d * 1.4, blur: d * 1.0, strength: 0.5 },
+                ShadowTerm { dx: d * 2.0, dy: d * 2.6, blur: d * 2.4, strength: 0.35 },
+            ],
+            |op| draw_mic(app, op, &l, m),
+            None,
+        );
+        draw_mic(app, p, &l, m);
+        app.hits.push((m.rect, Hit::Mic(t)));
+    }
+    // numbered marks by the capsules
+    for (&t, m) in shown.iter().zip(&views) {
+        let on = t == tab;
+        let lit = hot(app, Hit::Mic(t)) || pressed(app, Hit::Mic(t));
+        let c = Rect::centered(m.head.0 - m.side * m.k * 4.6, m.head.1 - m.k * 4.2, 19.0, 19.0);
+        p.ellipse(c, if on { ACCENT } else { rgb(46, 46, 50) });
+        p.ellipse_stroke(c, if lit { 2.0 } else { 1.0 }, if lit { rgb(255, 255, 255) } else { rgba(0, 0, 0, 160) });
+        p.text_in(Font::Bold, 8.5, if t == 0 { "1" } else { "2" }, c, 0.5, 0.5, if on { rgb(20, 20, 22) } else { TEXT });
+        app.hits.push((c, Hit::Mic(t)));
+    }
+    let describe = |t: u8| {
+        let v = |i: usize| (spec::CAB_KNOBS[i].fmt)(app.params.cab[i].value());
+        let kind = if t == 0 { app.params.mic1.value() } else { app.params.mic2.value() - 1 };
+        let k = mic_knobs(t);
+        format!("{} {} · {} · {}", spec::MICS[kind.clamp(0, 4) as usize].0, v(k[0]), v(k[1]), v(k[2]))
+    };
+    if !app.params.cab_on.value() && app.params.channel.value() != spec::ACOUSTIC {
+        p.text(Font::Bold, 9.0, "THE CAB IS OFF: you are hearing the amp with no speaker. Press CAB ON.", 33.0, r.y + 70.0, WARN);
+    }
+    let lbl = if two { format!("1:  {}      2:  {}", describe(0), describe(1)) } else { format!("1:  {}", describe(0)) };
+    p.text_in(Font::Bold, 8.5, &lbl, Rect::new(l.slot.x - 40.0, bx.bottom() + 40.0, l.slot.w + 80.0, 20.0), 0.5, 0.5, ACCENT);
     // control panel
     box_shadow(p, panel, 12.0, 140, 6.0, 10.0);
     p.grad(panel, 12.0, rgba(33, 33, 36, 235), rgba(16, 16, 19, 235));
     p.rrect_stroke(panel, 12.0, 1.0, with_alpha(ACCENT, 90));
-    p.text(Font::Bold, 14.0, "CABINET", panel.x + 18.0, panel.y + 20.0, ACCENT);
-    if app.params.channel.value() == spec::ACOUSTIC {
-        p.text(Font::Bold, 8.0, "SPEAKER MODEL — bypassed on the acoustic channel", panel.x + 22.0, panel.y + 64.0, DIM);
-    } else {
-        p.text(Font::Bold, 8.0, "SPEAKER MODEL", panel.x + 22.0, panel.y + 64.0, DIM);
-    }
-    p.text(Font::Bold, 8.0, "MICROPHONE — drag the mic across the speaker", panel.x + 22.0, panel.y + 226.0, DIM);
+    p.text(Font::Bold, 14.0, "CABINET", panel.x + 18.0, panel.y + 16.0, ACCENT);
+    let acoustic = app.params.channel.value() == spec::ACOUSTIC;
+    let note = if acoustic { "SPEAKER MODEL — bypassed on the acoustic channel" } else { "SPEAKER MODEL" };
+    p.text(Font::Bold, 8.0, note, panel.x + 22.0, panel.y + 50.0, DIM);
     let cab_on = app.params.cab_on.value();
-    switch(app, p, Rect::new(panel.right() - 104.0, panel.y + 22.0, 84.0, 28.0), "CAB ON", Hit::CabOn, cab_on, rgb(80, 180, 255));
+    switch(app, p, Rect::new(panel.right() - 104.0, panel.y + 16.0, 84.0, 28.0), "CAB ON", Hit::CabOn, cab_on, rgb(255, 160, 60));
     let model = app.params.cab_model.value();
-    for i in 0..4u8 {
-        let br = Rect::new(panel.x + 20.0 + (i % 2) as f32 * 172.0, panel.y + 86.0 + (i / 2) as f32 * 40.0, 164.0, 32.0);
-        button(app, p, br, spec::CAB_MODELS[i as usize], Hit::CabModel(i), model == i as i32, 8.5);
+    let cell = |k: usize, y: f32, h: f32| Rect::new(panel.x + 20.0 + (k % 3) as f32 * 115.0, panel.y + y + (k / 3) as f32 * (h + 6.0), 110.0, h);
+    for (k, i) in [0u8, 4, 1, 2, 3].into_iter().enumerate() {
+        button(app, p, cell(k, 70.0, 28.0), spec::CAB_MODELS[i as usize], Hit::CabModel(i), model == i as i32, 8.5);
     }
-    button(app, p, Rect::new(panel.x + 20.0, panel.y + 176.0, 120.0, 30.0), "LOAD IR…", Hit::LoadIr, false, 8.5);
+    button(app, p, cell(5, 70.0, 28.0), "LOAD IR…", Hit::LoadIr, false, 8.5);
     let ir_name = app
         .shared
         .user_ir
         .lock()
         .unwrap()
         .as_ref()
-        .map(|u| std::path::Path::new(&u.path).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default())
-        .unwrap_or_else(|| "no IR loaded".into());
-    p.text_fit(Font::Regular, 8.5, &ir_name, Rect::new(panel.x + 150.0, panel.y + 176.0, panel.w - 170.0, 30.0), 0.0, DIM);
+        .map(|u| std::path::Path::new(&u.path).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default());
+    if let Some(n) = ir_name {
+        p.text_fit(Font::Regular, 8.0, &n, Rect::new(panel.x + 135.0, panel.y + 134.0, panel.w - 155.0, 14.0), 0.0, DIM);
+    }
 
-    let (ks, gx) = (66.0, (panel.w - 40.0) / 2.0);
-    let img = app.tex("knob.png");
-    for i in 0..4 {
-        let cx = panel.x + 20.0 + gx * (i % 2) as f32 + gx / 2.0;
-        let mut cy = panel.y + 322.0 + (i / 2) as f32 * 124.0;
-        if cy + ks / 2.0 > panel.bottom() - 30.0 {
-            cy = panel.bottom() - 30.0 - ks / 2.0;
-        }
+    // the mics: which one the controls below are for, its type, then its place
+    p.text(Font::Bold, 8.0, "MICROPHONES", panel.x + 22.0, panel.y + 150.0, DIM);
+    let blend = app.params.cab[spec::cab::BLEND].value();
+    let share = |b: f32| format!("{:.0}%", 100.0 * b);
+    let tabs = if two { [format!("MIC 1 · {}", share(1.0 - blend)), format!("MIC 2 · {}", share(blend))] } else { ["MIC 1".into(), "MIC 2 · OFF".into()] };
+    for (t, name) in tabs.iter().enumerate() {
+        button(app, p, cell(t, 168.0, 28.0), name, Hit::MicTab(t as u8), tab == t as u8, 8.5);
+    }
+    let flip = app.params.mic_phase.value();
+    switch(app, p, cell(2, 168.0, 28.0), "FLIP PHASE", Hit::MicPhase, flip && two, rgb(255, 170, 70));
+    let kind = if tab == 1 { app.params.mic2.value() } else { app.params.mic1.value() + 1 };
+    let n = if tab == 1 { 6 } else { 5 };
+    let w = (340.0 - 5.0 * (n - 1) as f32) / n as f32;
+    for k in 0..n {
+        let v = if tab == 1 { k as u8 } else { k as u8 + 1 };
+        let name = if v == 0 { "OFF" } else { spec::MICS[v as usize - 1].0 };
+        button(app, p, Rect::new(panel.x + 20.0 + k as f32 * (w + 5.0), panel.y + 202.0, w, 28.0), name, Hit::MicKind(v), kind == v as i32, 8.5);
+    }
+    let about = if kind > 0 { spec::MICS[(kind as usize - 1).min(4)].1 } else { "One mic on the cab" };
+    p.text(Font::Regular, 8.5, about, panel.x + 22.0, panel.y + 237.0, DIM);
+
+    let img = app.tex("knob_iron.png");
+    let names = ["POSITION", "DISTANCE", "ANGLE", "MIC 2 BLEND", "LOW CUT", "HIGH CUT"];
+    let knobs = [mk[0], mk[1], mk[2], spec::cab::BLEND, spec::cab::LOW_CUT, spec::cab::HIGH_CUT];
+    // two rows, closer together in a small window
+    let (top, bottom) = (panel.y + 262.0, panel.bottom() - 12.0);
+    let row = ((bottom - top) / 2.0).min(112.0);
+    let ks = (row - 34.0).clamp(34.0, 58.0);
+    for (i, (&k, name)) in knobs.iter().zip(names).enumerate() {
+        let cx = panel.x + 20.0 + 340.0 / 3.0 * ((i % 3) as f32 + 0.5);
+        let cy = top + row * (i / 3) as f32 + 18.0 + ks / 2.0;
         let kr = Rect::centered(cx, cy, ks, ks);
-        knob(app, p, kr, Knob::Cab(i), img, KnobLook { pointer_to: 0.44, ticks: Some(with_alpha(ACCENT, 150)), baked_shadow: false });
-        p.text_in(Font::ArialBold, 7.5, spec::CAB_KNOBS[i].name, Rect::new(kr.x - 30.0, kr.y - 26.0, kr.w + 60.0, 14.0), 0.5, 0.5, TEXT);
+        knob(app, p, kr, Knob::Cab(k), img, KnobLook { pointer_to: 0.44, ticks: Some(with_alpha(ACCENT, 150)), baked_shadow: false, pointer: ACCENT });
+        p.text_in(Font::ArialBold, 7.5, name, Rect::new(kr.x - 30.0, kr.y - 22.0, kr.w + 60.0, 14.0), 0.5, 0.5, TEXT);
+        let val = (spec::CAB_KNOBS[k].fmt)(app.params.cab[k].value());
+        if row > 88.0 {
+            p.text_in(Font::Regular, 8.0, &val, Rect::new(kr.x - 30.0, kr.bottom() + 5.0, kr.w + 60.0, 12.0), 0.5, 0.5, DIM);
+        }
     }
 }
 
@@ -2001,11 +1625,11 @@ const EQ_THUMB_ASPECT: f32 = 94.0 / 192.0;
 const EQ_VIEW_DB: f32 = 18.0;
 
 fn eq_page(app: &mut App, p: &mut Painter, r: Rect) {
-    const GLOW: Color = [225.0 / 255.0, 230.0 / 255.0, 242.0 / 255.0, 1.0];
-    const CORE: Color = [255.0 / 255.0, 255.0 / 255.0, 255.0 / 255.0, 1.0];
-    p.fill(r, SLATE);
-    p.text(Font::Semibold, 15.0, "GRAPHIC EQ", 30.0, r.y + 20.0, rgb(240, 242, 245));
-    p.text(Font::Regular, 9.0, "Nine octave bands after the cab, before the post effects — drag a slider (double-click = 0 dB, wheel = fine steps)", 33.0, r.y + 52.0, rgba(205, 210, 220, 150));
+    const GLOW: Color = [1.0, 122.0 / 255.0, 22.0 / 255.0, 1.0];
+    const CORE: Color = [1.0, 206.0 / 255.0, 112.0 / 255.0, 1.0];
+    p.grad(r, 0.0, IRON_TOP, IRON_LOW);
+    p.text(Font::Semibold, 15.0, "GRAPHIC EQ", 30.0, r.y + 20.0, rgb(246, 236, 216));
+    p.text(Font::Regular, 9.0, "Nine octave bands after the cab, before the post effects — drag a slider (double-click = 0 dB, wheel = fine steps)", 33.0, r.y + 52.0, rgba(226, 212, 190, 160));
 
     let on = app.params.eq_on.value();
     let vals: Vec<f32> = app.params.eq.iter().map(|k| k.value()).collect();
@@ -2037,7 +1661,7 @@ fn eq_page(app: &mut App, p: &mut Painter, r: Rect) {
     p.image(panel_t, unit);
 
     // EQ ON and FLAT, top right above the unit
-    switch(app, p, Rect::new(unit.right() - 84.0, r.y + 22.0, 84.0, 28.0), "EQ ON", Hit::EqOn, on, rgb(236, 240, 248));
+    switch(app, p, Rect::new(unit.right() - 84.0, r.y + 22.0, 84.0, 28.0), "EQ ON", Hit::EqOn, on, rgb(255, 160, 60));
     button(app, p, Rect::new(unit.right() - 160.0, r.y + 22.0, 64.0, 28.0), "FLAT", Hit::EqFlat, false, 8.0);
 
     // response display on the glass: log frequency 20 Hz–20 kHz, ±18 dB
@@ -2046,14 +1670,14 @@ fn eq_page(app: &mut App, p: &mut Painter, r: Rect) {
     let dy = |d: f64| scr.cy() - (d as f32 / EQ_VIEW_DB) * (scr.h / 2.0 - 8.0);
     for d in [-12.0, -6.0, 0.0, 6.0, 12.0] {
         let y = dy(d);
-        p.fill(Rect::new(scr.x + 4.0, y, scr.w - 8.0, 1.0), rgba(255, 255, 255, if d == 0.0 { 36 } else { 12 }));
+        p.fill(Rect::new(scr.x + 4.0, y, scr.w - 8.0, 1.0), rgba(255, 170, 80, if d == 0.0 { 60 } else { 22 }));
         let lbl = if d == 0.0 { "0".to_string() } else { format!("{:+}", d) };
-        p.text_in(Font::Regular, 6.5, &lbl, Rect::new(scr.x + 8.0, y - 10.0, 30.0, 10.0), 0.0, 1.0, rgba(255, 255, 255, 60));
+        p.text_in(Font::Regular, 6.5, &lbl, Rect::new(scr.x + 8.0, y - 10.0, 30.0, 10.0), 0.0, 1.0, rgba(255, 170, 80, 120));
     }
     for (i, f) in spec::EQ_FREQS.iter().enumerate() {
         let x = fx(*f);
-        p.fill(Rect::new(x, scr.y + 4.0, 1.0, scr.h - 8.0), rgba(255, 255, 255, 10));
-        p.text_in(Font::Regular, 6.5, spec::EQ_KNOBS[i].name, Rect::new(x - 20.0, scr.bottom() - 16.0, 40.0, 12.0), 0.5, 0.5, rgba(255, 255, 255, 60));
+        p.fill(Rect::new(x, scr.y + 4.0, 1.0, scr.h - 8.0), rgba(255, 170, 80, 20));
+        p.text_in(Font::Regular, 6.5, spec::EQ_KNOBS[i].name, Rect::new(x - 20.0, scr.bottom() - 16.0, 40.0, 12.0), 0.5, 0.5, rgba(255, 170, 80, 120));
     }
     p.push_clip(scr.inflate(-3.0, -3.0));
     // at the running rate, so the top band's squeeze towards Nyquist shows as it sounds
@@ -2067,7 +1691,7 @@ fn eq_page(app: &mut App, p: &mut Painter, r: Rect) {
             (fx(f), dy(resp(f.min(0.499 * fs)).clamp(-40.0, 40.0)))
         })
         .collect();
-    // a soft white glow round a bright core, like the concept's display
+    // a molten glow round a bright core
     let passes: &[(f32, Color)] = if on { &[(14.0, with_alpha(GLOW, 18)), (6.0, with_alpha(GLOW, 60)), (2.2, CORE)] } else { &[(2.0, with_alpha(DIM, 150))] };
     for &(w, c) in passes {
         for s in pts.windows(2) {
@@ -2480,7 +2104,7 @@ fn audio_settings(app: &mut App, p: &mut Painter, w: f32, h: f32) {
 
     p.fill(Rect::new(0.0, 0.0, w, h), rgba(0, 0, 0, 150));
     app.hits.push((Rect::new(0.0, 0.0, w, h), Hit::Block));
-    let r = Rect::centered(w / 2.0, h / 2.0, 600.0, 474.0);
+    let r = Rect::centered(w / 2.0, h / 2.0, 600.0, 500.0);
     p.rrect(Rect::new(r.x + 6.0, r.y + 10.0, r.w, r.h), 12.0, rgba(0, 0, 0, 120));
     p.grad(r, 12.0, rgb(33, 33, 36), rgb(18, 18, 21));
     p.rrect_stroke(r, 12.0, 1.0, with_alpha(ACCENT, 140));
@@ -2534,7 +2158,7 @@ fn audio_settings(app: &mut App, p: &mut Painter, w: f32, h: f32) {
         }
         Driver::Jack => {
             selector(app, p, "INPUT CHANNEL", &format!("Input {}", pend.input_channel + 1), y, r, Field::DeviceChannel);
-            hint = "Joins the JACK graph (PipeWire's JACK support works too) and connects to the system ports. Buffer size and sample rate come from the JACK server.";
+            hint = "A smaller buffer means less delay; go up a step if it crackles. The system has the last word: what it really runs at is shown at the top right.";
         }
         Driver::DiFile => {
             p.text_in(Font::Bold, 8.0, "DI RECORDING", Rect::new(r.x + 24.0, y, 150.0, 32.0), 0.0, 0.5, DIM);
@@ -2552,104 +2176,29 @@ fn audio_settings(app: &mut App, p: &mut Painter, w: f32, h: f32) {
         }
     }
 
-    update_row(app, p, r, r.bottom() - 170.0);
+    if matches!(pend.driver, Driver::Jack | Driver::Alsa) {
+        y += 44.0;
+        let ms = pend.buffer as f32 / pend.rate.max(1) as f32 * 1000.0;
+        selector(app, p, "BUFFER SIZE", &format!("{} samples  ({ms:.1} ms)", pend.buffer), y, r, Field::Buffer);
+        y += 44.0;
+        selector(app, p, "SAMPLE RATE", &format!("{} kHz", pend.rate as f32 / 1000.0), y, r, Field::Rate);
+        y += 44.0;
+        let o = pend.rec_offset;
+        let t = if o == 0 { "automatic".to_string() } else { format!("automatic, then {} ms {}", o.abs(), if o > 0 { "earlier" } else { "later" }) };
+        selector(app, p, "RECORDED TAKES", &t, y, r, Field::RecOffset);
+    }
 
     // hint, wrapped over two lines at a word boundary
     let hr = Rect::new(r.x + 24.0, r.bottom() - 122.0, r.w - 48.0, 34.0);
     let (a1, a2) = wrap2(hint, hr.w);
     p.text(Font::Regular, 8.5, &a1, hr.x, hr.y, DIM);
     p.text(Font::Regular, 8.5, &a2, hr.x, hr.y + 16.0, DIM);
+    p.text(Font::Semibold, 8.5, concat!("Tube Foundry ", env!("CARGO_PKG_VERSION")), r.x + 24.0, r.bottom() - 51.0, TEXT);
+    p.text(Font::Regular, 7.5, "Based on Jwala by gvrocksnow. Free software, GPL-3.0.", r.x + 24.0, r.bottom() - 34.0, DIM);
     let col = if running { rgb(120, 220, 140) } else { rgb(230, 120, 90) };
     p.text_fit(Font::Semibold, 8.5, &status, Rect::new(r.x + 24.0, r.bottom() - 82.0, r.w - 48.0, 20.0), 0.0, col);
     button(app, p, Rect::new(r.right() - 24.0 - 150.0, r.bottom() - 52.0, 150.0, 34.0), "APPLY & START", Hit::ApplyAudio, true, 9.0);
     button(app, p, Rect::new(r.right() - 24.0 - 270.0, r.bottom() - 52.0, 110.0, 34.0), "CANCEL", Hit::CloseSettings, false, 9.0);
-}
-
-/// "UPDATES  [AUTO-UPDATE ON] [CHECK NOW]" on the settings page.
-fn update_row(app: &mut App, p: &mut Painter, r: Rect, y: f32) {
-    use crate::standalone::update::{Status, VERSION};
-    let Some(a) = &app.audio else { return };
-    let (on, status, progress) = (a.auto_update, a.updater.status(), a.updater.progress());
-    let note = match &status {
-        Status::Checking => "checking…".to_string(),
-        Status::Available(rel) | Status::Downloading(rel) | Status::Ready(rel, ..) => format!("v{} available", rel.version),
-        _ => a.update_note.clone(),
-    };
-    p.line(r.x + 24.0, y - 14.0, r.right() - 24.0, y - 14.0, 1.0, rgba(255, 255, 255, 18));
-    p.text_in(Font::Bold, 8.0, "UPDATES", Rect::new(r.x + 24.0, y, 150.0, 18.0), 0.0, 0.5, DIM);
-    let sub = if note.is_empty() { format!("this is v{VERSION}") } else { format!("v{VERSION} · {note}") };
-    let col = if note == "check failed" { rgb(230, 120, 90) } else if note == "up to date" { rgb(120, 220, 140) } else { DIM };
-    p.text_fit(Font::Regular, 8.0, &sub, Rect::new(r.x + 24.0, y + 16.0, 140.0, 16.0), 0.0, col);
-    let x0 = r.x + 170.0;
-    let bw = (r.right() - 24.0 - x0 - 8.0) / 2.0;
-    button(app, p, Rect::new(x0, y, bw, 32.0), if on { "AUTO-UPDATE: ON" } else { "AUTO-UPDATE: OFF" }, Hit::ToggleAutoUpdate, on, 8.5);
-    let (label, hit) = match &status {
-        Status::Checking => ("CHECKING…".to_string(), Hit::Block),
-        Status::Downloading(rel) => match progress {
-            Some(f) => (format!("DOWNLOADING {:.0}%", f * 100.0), Hit::Block),
-            None => (format!("DOWNLOADING v{}…", rel.version), Hit::Block),
-        },
-        Status::Ready(..) => ("INSTALLING…".to_string(), Hit::Block),
-        Status::Available(rel) => (format!("INSTALL v{}", rel.version), Hit::InstallUpdate),
-        _ => ("CHECK NOW".to_string(), Hit::CheckUpdate),
-    };
-    let br = Rect::new(x0 + bw + 8.0, y, bw, 32.0);
-    button(app, p, br, &label, hit, matches!(status, Status::Available(_)), 8.5);
-    if hit == Hit::Block {
-        p.rrect(br, 5.0, rgba(20, 18, 16, 120)); // busy
-    }
-    if let (Status::Downloading(_), Some(f)) = (&status, progress) {
-        let track = Rect::new(br.x + 6.0, br.bottom() - 6.0, br.w - 12.0, 3.0);
-        p.rrect(track, 1.5, rgba(255, 255, 255, 28));
-        if f > 0.0 {
-            p.rrect(Rect::new(track.x, track.y, (track.w * f).max(3.0), track.h), 1.5, ACCENT);
-        }
-    }
-}
-
-/// "Jwala vX is available  [INSTALL] [SKIP] [LATER]" under the header (standalone only).
-fn update_banner(app: &mut App, p: &mut Painter, w: f32) {
-    use crate::standalone::update::Status;
-    let Some(a) = &app.audio else { return };
-    if a.pending.is_some() {
-        return; // the settings page has its own update row
-    }
-    let progress = a.updater.progress();
-    let (text, buttons, bar) = match a.updater.status() {
-        Status::Available(rel) if rel.version != a.skipped_version && !a.update_dismissed => (format!("Jwala v{} is available", rel.version), true, None),
-        Status::Downloading(rel) if !a.update_dismissed => match progress {
-            Some(f) => (format!("Downloading Jwala v{}…  {:.0}%", rel.version, f * 100.0), false, Some(f)),
-            None => (format!("Downloading Jwala v{}…", rel.version), false, Some(0.0)),
-        },
-        Status::Ready(rel, ..) => (format!("Installing Jwala v{}…", rel.version), false, None),
-        _ => return,
-    };
-    let bw = if buttons { 3.0 * 76.0 + 2.0 * 6.0 + 12.0 } else { 0.0 };
-    // sized for "100%" so the banner doesn't twitch as the number grows
-    let widest = if bar.is_some() { format!("{text}100%") } else { text.clone() };
-    let tw = text::measure(Font::Semibold, 9.5, &widest).max(260.0) + 36.0;
-    let r = Rect::new(((w - tw - bw) / 2.0).round(), HEADER + 10.0, tw + bw, 40.0);
-    p.rrect(Rect::new(r.x + 3.0, r.y + 5.0, r.w, r.h), 8.0, rgba(0, 0, 0, 110));
-    p.rrect(r, 8.0, rgba(24, 24, 27, 245));
-    p.rrect_stroke(r, 8.0, 1.0, with_alpha(ACCENT, 170));
-    app.hits.push((r, Hit::Block));
-    if let Some(f) = bar {
-        p.text_in(Font::Semibold, 9.5, &text, Rect::new(r.x + 18.0, r.y, tw - 18.0, r.h - 8.0), 0.0, 0.5, TEXT);
-        let track = Rect::new(r.x + 18.0, r.bottom() - 12.0, r.w - 36.0, 4.0);
-        p.rrect(track, 2.0, rgba(255, 255, 255, 28));
-        if f > 0.0 {
-            p.rrect(Rect::new(track.x, track.y, (track.w * f).max(4.0), track.h), 2.0, ACCENT);
-        }
-    } else {
-        p.text_in(Font::Semibold, 9.5, &text, Rect::new(r.x + 18.0, r.y, tw - 18.0, r.h), 0.0, 0.5, TEXT);
-    }
-    if buttons {
-        let mut x = r.x + tw;
-        for (label, hit, primary) in [("INSTALL", Hit::InstallUpdate, true), ("SKIP", Hit::SkipUpdate, false), ("LATER", Hit::LaterUpdate, false)] {
-            button(app, p, Rect::new(x, r.y + 6.0, 76.0, 28.0), label, hit, primary, 8.0);
-            x += 82.0;
-        }
-    }
 }
 
 fn a_driver_is(app: &App, d: crate::standalone::Driver, asio: &str) -> bool {

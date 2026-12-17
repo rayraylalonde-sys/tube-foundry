@@ -1,6 +1,6 @@
 //! The nih-plug plugin: audio callback, cab-IR background builder and state shared with the UI.
 
-use crate::dsp::convolver::{build_cab, PreparedIr};
+use crate::dsp::convolver::{build_cab, CabSetup, PreparedIr};
 use crate::dsp::rig::Rig;
 use crate::dsp::tuner::TunerShared;
 use crate::params::TubeParams;
@@ -22,6 +22,11 @@ pub struct UserIr {
 pub struct Shared {
     pub tuner: TunerShared,
     pub meter_in: AtomicF32,
+    /// The loudest the interface has sent, before the INPUT knob, and how often it has been overloaded, since the meter
+    /// was last clicked; and whether it is now (`dsp::overload`).
+    pub in_peak: AtomicF32,
+    pub in_clips: AtomicU32,
+    pub in_over: AtomicBool,
     pub meter_l: AtomicF32,
     pub meter_r: AtomicF32,
     pub cpu: AtomicF32,
@@ -32,24 +37,30 @@ pub struct Shared {
     pub user_ir_version: AtomicU32,
     /// A freshly built cab IR waiting for the audio thread.
     pending_ir: Mutex<Option<PreparedIr>>,
-    /// Cab model the standalone host should build (-1 = none), set from the audio thread.
-    pub cab_request: std::sync::atomic::AtomicI32,
+    /// The cab and mics to build next, and whether the standalone host should build them; set from the audio thread.
+    cab_setup: Mutex<CabSetup>,
+    pub cab_request: AtomicBool,
     /// IRs the audio thread swapped out, dropped on the next build (keeps deallocation off the audio thread).
     retired_ir: Mutex<Vec<PreparedIr>>,
+    /// The four-track recorder (standalone only).
+    pub recorder: std::sync::OnceLock<Arc<crate::standalone::recorder::Recorder>>,
+    /// The amp is playing a recorded track, not what the interface sends (which is all the CLIP light is about).
+    pub reamping: AtomicBool,
     /// True while running as the standalone app (the editor then saves/restores the last state itself).
     pub standalone: AtomicBool,
 }
 
 impl Shared {
-    /// Builds the IR for `model` and hands it to the audio thread.
-    pub fn build_cab(&self, model: usize) {
+    /// Builds the IRs for the cab asked for last and hands it to the audio thread.
+    pub fn build_cab(&self) {
         let fs = self.sample_rate.load(Ordering::Relaxed) as f64;
         if fs <= 0.0 {
             return;
         }
+        let setup = *self.cab_setup.lock().unwrap();
         let ir = {
             let user = self.user_ir.lock().unwrap();
-            build_cab(fs, model, user.as_ref().map(|u| (u.data.as_slice(), u.rate)))
+            build_cab(fs, &setup, user.as_ref().map(|u| (u.data.as_slice(), u.rate)))
         };
         *self.pending_ir.lock().unwrap() = Some(ir);
         self.retired_ir.lock().unwrap().clear();
@@ -79,7 +90,7 @@ impl Shared {
 }
 
 pub enum Task {
-    BuildCab(usize),
+    BuildCab,
 }
 
 /// The signal chain plus everything around it (cab IR swaps, tuner feed, meters, CPU load).
@@ -89,7 +100,8 @@ pub struct Engine {
     shared: Arc<Shared>,
     rig: Rig,
     input: Vec<f32>,
-    cab_built: (i32, u32),
+    cab_built: (CabSetup, u32),
+    over: crate::dsp::overload::Overload,
 }
 
 impl Engine {
@@ -103,41 +115,56 @@ impl Engine {
         if !ir_path.is_empty() && shared.user_ir.lock().unwrap().is_none() {
             let _ = shared.load_user_ir(&ir_path);
         }
+        shared.in_over.store(false, Ordering::Relaxed);
         let st = params.snapshot();
         let mut rig = Rig::new(fs, &st, max);
-        let model = st.cab.model as usize;
         {
             let user = shared.user_ir.lock().unwrap();
-            rig.swap_cab(build_cab(fs, model, user.as_ref().map(|u| (u.data.as_slice(), u.rate))));
+            rig.swap_cab(build_cab(fs, &st.cab.setup, user.as_ref().map(|u| (u.data.as_slice(), u.rate))));
         }
-        let cab_built = (model as i32, shared.user_ir_version.load(Ordering::Relaxed));
-        Engine { params, shared, rig, input: vec![0.0; max], cab_built }
+        let cab_built = (st.cab.setup, shared.user_ir_version.load(Ordering::Relaxed));
+        Engine { params, shared, rig, input: vec![0.0; max], cab_built, over: crate::dsp::overload::Overload::new(fs) }
     }
 
     /// `l` holds the mono input on entry; `l`/`r` hold the stereo output on return.
-    /// `request_cab(model)` is called when the cab IR must be rebuilt off the audio thread.
-    pub fn process(&mut self, l: &mut [f32], r: &mut [f32], request_cab: &mut dyn FnMut(usize)) {
+    /// `request_cab()` is called when the cab IR must be rebuilt off the audio thread.
+    pub fn process(&mut self, l: &mut [f32], r: &mut [f32], request_cab: &mut dyn FnMut()) {
         let t0 = std::time::Instant::now();
         let shared = &*self.shared;
         let st = self.params.snapshot();
 
-        // cab model or user IR changed: rebuild in the background, swap in when ready
-        let want = (st.cab.model as i32, shared.user_ir_version.load(Ordering::Relaxed));
+        // cab, mics or user IR changed: rebuild in the background, swap in when ready
+        let want = (st.cab.setup, shared.user_ir_version.load(Ordering::Relaxed));
         if want != self.cab_built {
-            self.cab_built = want;
-            request_cab(want.0 as usize);
+            if let Ok(mut s) = shared.cab_setup.try_lock() {
+                *s = want.0;
+                self.cab_built = want;
+                request_cab();
+            }
         }
-        if let Ok(mut slot) = shared.pending_ir.try_lock() {
-            if let Some(ir) = slot.take() {
-                let old = self.rig.swap_cab(ir);
-                if let Ok(mut retired) = shared.retired_ir.try_lock() {
-                    if retired.len() < retired.capacity() {
+        // (one at a time: each fades in over the last; and only with somewhere to put the one it replaces, so nothing is
+        // freed on this thread)
+        if !self.rig.cab_fading() {
+            if let (Ok(mut slot), Ok(mut retired)) = (shared.pending_ir.try_lock(), shared.retired_ir.try_lock()) {
+                if retired.len() < retired.capacity() {
+                    if let Some(old) = slot.take().and_then(|ir| self.rig.swap_cab(ir)) {
                         retired.push(old);
-                    } else {
-                        *slot = Some(old); // no room without allocating: park it in the slot instead
                     }
                 }
             }
+        }
+
+        let mut top = 0.0f32;
+        let live = !shared.reamping.load(Ordering::Relaxed);
+        for x in l.iter().filter(|_| live) {
+            top = top.max(x.abs());
+            if self.over.push(*x) {
+                shared.in_clips.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        shared.in_over.store(live && self.over.lit(), Ordering::Relaxed);
+        if top > shared.in_peak.load(Ordering::Relaxed) {
+            shared.in_peak.store(top, Ordering::Relaxed);
         }
 
         let n = l.len();
@@ -177,14 +204,13 @@ impl Default for Jwala {
         let shared = Shared::default();
         shared.standalone.store(crate::STANDALONE.load(Ordering::Relaxed), Ordering::Relaxed);
         shared.retired_ir.lock().unwrap().reserve(8);
-        shared.cab_request.store(-1, Ordering::Relaxed);
         Jwala { params: Arc::new(TubeParams::default()), shared: Arc::new(shared), engine: None, scratch: Vec::new() }
     }
 }
 
 impl Plugin for Jwala {
-    const NAME: &'static str = "Jwala";
-    const VENDOR: &'static str = "Jwala";
+    const NAME: &'static str = "Tube Foundry";
+    const VENDOR: &'static str = "Tube Foundry";
     const URL: &'static str = "";
     const EMAIL: &'static str = "";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
@@ -204,7 +230,7 @@ impl Plugin for Jwala {
     fn task_executor(&mut self) -> TaskExecutor<Self> {
         let shared = self.shared.clone();
         Box::new(move |task| match task {
-            Task::BuildCab(model) => shared.build_cab(model),
+            Task::BuildCab => shared.build_cab(),
         })
     }
 
@@ -231,7 +257,7 @@ impl Plugin for Jwala {
             }
             return ProcessStatus::Normal;
         };
-        let mut request = |model: usize| context.execute_background(Task::BuildCab(model));
+        let mut request = || context.execute_background(Task::BuildCab);
         let channels = buffer.as_slice();
         let (l, rest) = channels.split_at_mut(1);
         match rest.first_mut() {
@@ -246,7 +272,7 @@ impl Plugin for Jwala {
 }
 
 impl ClapPlugin for Jwala {
-    const CLAP_ID: &'static str = "com.jwala.amp-rig";
+    const CLAP_ID: &'static str = "com.tubefoundry.rig";
     const CLAP_DESCRIPTION: Option<&'static str> = Some("Tube amp, cab and effects rig");
     const CLAP_MANUAL_URL: Option<&'static str> = None;
     const CLAP_SUPPORT_URL: Option<&'static str> = None;
@@ -254,6 +280,6 @@ impl ClapPlugin for Jwala {
 }
 
 impl Vst3Plugin for Jwala {
-    const VST3_CLASS_ID: [u8; 16] = *b"JwalaGuitarRig01";
+    const VST3_CLASS_ID: [u8; 16] = *b"TubeFoundryRig01";
     const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] = &[Vst3SubCategory::Fx, Vst3SubCategory::Distortion];
 }

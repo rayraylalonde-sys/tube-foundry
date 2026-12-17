@@ -24,26 +24,28 @@ pub struct Persisted {
 
 pub struct TubeParams {
     pub globals: Vec<FloatParam>,
+    /// `spec::GUITAR`
+    pub guitar: FloatParam,
     pub amp: Vec<FloatParam>,
     pub channel: IntParam,
+    /// BRIGHT on the WREN, and on the KESTREL.
     pub bright: BoolParam,
+    pub k800_bright: BoolParam,
     pub decay: BoolParam,
-    pub attack: BoolParam,
-    pub dynamic: BoolParam,
-    /// The KESTREL K-800's, the ORIOLE's and the MYNA's STANDBY switch.
+    /// The KESTREL K-800's,  the MYNA's STANDBY switch.
     pub standby: BoolParam,
-    /// The ORIOLE's knobs (`spec::ORIOLE_KNOBS`) and its FULL / HALF power switch.
-    pub oriole: Vec<FloatParam>,
-    pub half_power: BoolParam,
     /// The MYNA's knobs (`spec::MYNA_KNOBS`) and its BRIGHT and CRUNCH switches.
     pub myna: Vec<FloatParam>,
     pub myna_bright: BoolParam,
     pub myna_crunch: BoolParam,
     pub myna_od_bright: BoolParam,
-    /// The NIGHTJAR's knobs (`spec::NIGHTJAR_KNOBS`).
-    pub nightjar: Vec<FloatParam>,
     pub cab_on: BoolParam,
     pub cab_model: IntParam,
+    /// Which speaker each mic is on, the mic types (MIC 2: 0 = off, else the type + 1) and MIC 2's polarity.
+    pub cab_speaker: [IntParam; 2],
+    pub mic1: IntParam,
+    pub mic2: IntParam,
+    pub mic_phase: BoolParam,
     pub cab: Vec<FloatParam>,
     pub eq_on: BoolParam,
     /// Graphic EQ bands, then LEVEL.
@@ -82,24 +84,28 @@ impl Default for TubeParams {
     fn default() -> Self {
         TubeParams {
             globals: spec::GLOBALS.iter().map(|p| knob("Global", p)).collect(),
+            guitar: knob("Global", &spec::GUITAR),
             amp: spec::AMP_KNOBS.iter().map(|p| knob("Amp", p)).collect(),
-            channel: IntParam::new("Amp Channel", 1, IntRange::Linear { min: 0, max: spec::LAST_CHANNEL })
+            channel: IntParam::new("Amp Channel", spec::K800_HIGH, IntRange::Linear { min: 0, max: spec::LAST_CHANNEL })
                 .with_value_to_string(Arc::new(|v| spec::CHANNELS[v.clamp(0, spec::LAST_CHANNEL) as usize].to_string())),
             bright: BoolParam::new("Amp Bright", false),
+            k800_bright: BoolParam::new("Kestrel Bright", false),
             decay: BoolParam::new("Amp Decay", false),
-            attack: BoolParam::new("Amp Attack", false),
-            dynamic: BoolParam::new("Amp Dynamic", false),
             standby: BoolParam::new("Amp Standby", false),
-            oriole: spec::ORIOLE_KNOBS.iter().map(|p| knob("Oriole-100", p)).collect(),
-            half_power: BoolParam::new("Oriole-100 Half Power", false),
             myna: spec::MYNA_KNOBS.iter().map(|p| knob("Myna", p)).collect(),
             myna_bright: BoolParam::new("Myna Bright", false),
             myna_crunch: BoolParam::new("Myna Crunch", false),
             myna_od_bright: BoolParam::new("Myna OD Bright", false),
-            nightjar: spec::NIGHTJAR_KNOBS.iter().map(|p| knob("Nightjar", p)).collect(),
             cab_on: BoolParam::new("Cab On", true),
-            cab_model: IntParam::new("Cab Model", 0, IntRange::Linear { min: 0, max: 3 })
-                .with_value_to_string(Arc::new(|v| spec::CAB_MODELS[v.clamp(0, 3) as usize].to_string())),
+            cab_model: IntParam::new("Cab Model", 0, IntRange::Linear { min: 0, max: 4 })
+                .with_value_to_string(Arc::new(|v| spec::CAB_MODELS[v.clamp(0, 4) as usize].to_string())),
+            cab_speaker: [("Cab Mic 1 Speaker", 1), ("Cab Mic 2 Speaker", 0)]
+                .map(|(n, d)| IntParam::new(n, d, IntRange::Linear { min: 0, max: 3 }).with_value_to_string(Arc::new(|v| (v + 1).to_string()))),
+            mic1: IntParam::new("Cab Mic 1", spec::MIC1_DEFAULT, IntRange::Linear { min: 0, max: 4 })
+                .with_value_to_string(Arc::new(|v| spec::MICS[v.clamp(0, 4) as usize].0.to_string())),
+            mic2: IntParam::new("Cab Mic 2", spec::MIC2_DEFAULT, IntRange::Linear { min: 0, max: 5 })
+                .with_value_to_string(Arc::new(|v| if v < 1 { "OFF".to_string() } else { spec::MICS[(v - 1).min(4) as usize].0.to_string() })),
+            mic_phase: BoolParam::new("Cab Mic 2 Phase", false),
             cab: spec::CAB_KNOBS.iter().map(|p| knob("Cab", p)).collect(),
             eq_on: BoolParam::new("EQ On", false),
             eq: spec::EQ_KNOBS.iter().map(|p| knob("EQ", p)).collect(),
@@ -115,12 +121,8 @@ impl Default for TubeParams {
 pub enum Knob {
     Global(usize),
     Amp(usize),
-    /// `spec::ORIOLE_KNOBS`
-    Oriole(usize),
     /// `spec::MYNA_KNOBS`
     Myna(usize),
-    /// `spec::NIGHTJAR_KNOBS`
-    Nightjar(usize),
     Cab(usize),
     Eq(usize),
     Pre(usize, usize),
@@ -132,9 +134,7 @@ impl TubeParams {
         match k {
             Knob::Global(i) => &self.globals[i],
             Knob::Amp(i) => &self.amp[i],
-            Knob::Oriole(i) => &self.oriole[i],
             Knob::Myna(i) => &self.myna[i],
-            Knob::Nightjar(i) => &self.nightjar[i],
             Knob::Cab(i) => &self.cab[i],
             Knob::Eq(i) => &self.eq[i],
             Knob::Pre(f, i) => &self.pre[f].knobs[i],
@@ -146,9 +146,7 @@ impl TubeParams {
         match k {
             Knob::Global(i) => &spec::GLOBALS[i],
             Knob::Amp(i) => &spec::AMP_KNOBS[i],
-            Knob::Oriole(i) => &spec::ORIOLE_KNOBS[i],
             Knob::Myna(i) => &spec::MYNA_KNOBS[i],
-            Knob::Nightjar(i) => &spec::NIGHTJAR_KNOBS[i],
             Knob::Cab(i) => &spec::CAB_KNOBS[i],
             Knob::Eq(i) => &spec::EQ_KNOBS[i],
             Knob::Pre(f, i) => &spec::PRE[f].params[i],
@@ -168,6 +166,7 @@ impl TubeParams {
         };
         let mut st = RigState {
             input: self.globals[0].value(),
+            guitar: self.guitar.value(),
             gate: self.globals[1].value(),
             output: self.globals[2].value(),
             amp: AmpState {
@@ -180,26 +179,20 @@ impl TubeParams {
                 master: a(6),
                 channel: self.channel.value() as u8,
                 bright: self.bright.value(),
+                k800_bright: self.k800_bright.value(),
                 decay: self.decay.value(),
-                attack: self.attack.value(),
-                dynamic: self.dynamic.value(),
                 standby: self.standby.value(),
-                oriole: std::array::from_fn(|i| self.oriole[i].value()),
-                half_power: self.half_power.value(),
                 myna: std::array::from_fn(|i| self.myna[i].value()),
                 myna_bright: self.myna_bright.value(),
                 myna_crunch: self.myna_crunch.value(),
                 myna_od_bright: self.myna_od_bright.value(),
-                nightjar: std::array::from_fn(|i| self.nightjar[i].value()),
             },
-            cab: CabState {
-                enabled: self.cab_on.value(),
-                model: self.cab_model.value() as u8,
-                mic_pos: self.cab[0].value(),
-                distance: self.cab[1].value(),
-                low_cut: self.cab[2].value(),
-                high_cut: self.cab[3].value(),
-            },
+            cab: CabState::new(
+                self.cab_on.value(),
+                [self.cab_model.value(), self.mic1.value(), self.mic2.value(), self.cab_speaker[0].value(), self.cab_speaker[1].value()].map(|v| v as u8),
+                self.mic_phase.value(),
+                |i| self.cab[i].value(),
+            ),
             eq: EqState { on: self.eq_on.value(), p: std::array::from_fn(|i| self.eq[i].value()) },
             ..Default::default()
         };
@@ -219,30 +212,28 @@ impl TubeParams {
         for (p, s) in self.globals.iter().zip(&spec::GLOBALS) {
             d.insert(format!("global.{}", s.name), p.value());
         }
+        d.insert("global.GUITAR".into(), self.guitar.value());
         for (p, s) in self.amp.iter().zip(&spec::AMP_KNOBS) {
             d.insert(format!("amp.{}", s.name), p.value());
         }
         d.insert("amp.CHANNEL".into(), self.channel.value() as f32);
         d.insert("amp.BRIGHT".into(), self.bright.value() as i32 as f32);
+        d.insert("amp.K800 BRIGHT".into(), self.k800_bright.value() as i32 as f32);
         d.insert("amp.DECAY".into(), self.decay.value() as i32 as f32);
-        d.insert("amp.ATTACK".into(), self.attack.value() as i32 as f32);
-        d.insert("amp.DYNAMIC".into(), self.dynamic.value() as i32 as f32);
         d.insert("amp.STANDBY".into(), self.standby.value() as i32 as f32);
-        for (p, s) in self.oriole.iter().zip(&spec::ORIOLE_KNOBS) {
-            d.insert(format!("oriole.{}", s.name), p.value());
-        }
-        d.insert("oriole.HALF".into(), self.half_power.value() as i32 as f32);
         for (p, s) in self.myna.iter().zip(&spec::MYNA_KNOBS) {
             d.insert(format!("myna.{}", s.name), p.value());
         }
         d.insert("myna.BRIGHT".into(), self.myna_bright.value() as i32 as f32);
         d.insert("myna.CRUNCH".into(), self.myna_crunch.value() as i32 as f32);
         d.insert("myna.OD BRIGHT".into(), self.myna_od_bright.value() as i32 as f32);
-        for (p, s) in self.nightjar.iter().zip(&spec::NIGHTJAR_KNOBS) {
-            d.insert(format!("nightjar.{}", s.name), p.value());
-        }
         d.insert("cab.ON".into(), self.cab_on.value() as i32 as f32);
         d.insert("cab.MODEL".into(), self.cab_model.value() as f32);
+        d.insert("cab.SPEAKER".into(), self.cab_speaker[0].value() as f32);
+        d.insert("cab.SPEAKER 2".into(), self.cab_speaker[1].value() as f32);
+        d.insert("cab.MIC 1".into(), self.mic1.value() as f32);
+        d.insert("cab.MIC 2".into(), self.mic2.value() as f32);
+        d.insert("cab.PHASE".into(), self.mic_phase.value() as i32 as f32);
         for (p, s) in self.cab.iter().zip(&spec::CAB_KNOBS) {
             d.insert(format!("cab.{}", s.name), p.value());
         }
@@ -265,30 +256,28 @@ impl TubeParams {
         for (p, s) in self.globals.iter().zip(&spec::GLOBALS) {
             v.push((format!("global.{}", s.name), p.as_ptr(), "Global".into()));
         }
+        v.push(("global.GUITAR".into(), self.guitar.as_ptr(), "Global".into()));
         for (p, s) in self.amp.iter().zip(&spec::AMP_KNOBS) {
             v.push((format!("amp.{}", s.name), p.as_ptr(), "Amp".into()));
         }
         v.push(("amp.CHANNEL".into(), self.channel.as_ptr(), "Amp".into()));
         v.push(("amp.BRIGHT".into(), self.bright.as_ptr(), "Amp".into()));
+        v.push(("amp.K800 BRIGHT".into(), self.k800_bright.as_ptr(), "Amp".into()));
         v.push(("amp.DECAY".into(), self.decay.as_ptr(), "Amp".into()));
-        v.push(("amp.ATTACK".into(), self.attack.as_ptr(), "Amp".into()));
-        v.push(("amp.DYNAMIC".into(), self.dynamic.as_ptr(), "Amp".into()));
         v.push(("amp.STANDBY".into(), self.standby.as_ptr(), "Amp".into()));
-        for (p, s) in self.oriole.iter().zip(&spec::ORIOLE_KNOBS) {
-            v.push((format!("oriole.{}", s.name), p.as_ptr(), "Oriole-100".into()));
-        }
-        v.push(("oriole.HALF".into(), self.half_power.as_ptr(), "Oriole-100".into()));
         for (p, s) in self.myna.iter().zip(&spec::MYNA_KNOBS) {
             v.push((format!("myna.{}", s.name), p.as_ptr(), "Myna".into()));
         }
         v.push(("myna.BRIGHT".into(), self.myna_bright.as_ptr(), "Myna".into()));
         v.push(("myna.CRUNCH".into(), self.myna_crunch.as_ptr(), "Myna".into()));
         v.push(("myna.OD BRIGHT".into(), self.myna_od_bright.as_ptr(), "Myna".into()));
-        for (p, s) in self.nightjar.iter().zip(&spec::NIGHTJAR_KNOBS) {
-            v.push((format!("nightjar.{}", s.name), p.as_ptr(), "Nightjar".into()));
-        }
         v.push(("cab.ON".into(), self.cab_on.as_ptr(), "Cab".into()));
         v.push(("cab.MODEL".into(), self.cab_model.as_ptr(), "Cab".into()));
+        v.push(("cab.SPEAKER".into(), self.cab_speaker[0].as_ptr(), "Cab".into()));
+        v.push(("cab.SPEAKER 2".into(), self.cab_speaker[1].as_ptr(), "Cab".into()));
+        v.push(("cab.MIC 1".into(), self.mic1.as_ptr(), "Cab".into()));
+        v.push(("cab.MIC 2".into(), self.mic2.as_ptr(), "Cab".into()));
+        v.push(("cab.PHASE".into(), self.mic_phase.as_ptr(), "Cab".into()));
         for (p, s) in self.cab.iter().zip(&spec::CAB_KNOBS) {
             v.push((format!("cab.{}", s.name), p.as_ptr(), "Cab".into()));
         }

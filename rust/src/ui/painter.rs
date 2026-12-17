@@ -7,7 +7,10 @@ use bytemuck::{Pod, Zeroable};
 pub type Color = [f32; 4];
 
 pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
-    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a as f32 / 255.0]
+    // the interface's neutral greys are drawn as warm iron: one place sets the app's whole tone
+    let grey = r.max(g).max(b) - r.min(g).min(b) <= 8;
+    let (kr, kg, kb) = match r { _ if !grey => (1.0, 1.0, 1.0), 0..=99 => (1.14, 0.98, 0.84), 100..=199 => (1.06, 0.99, 0.89), _ => (1.0, 0.97, 0.90) };
+    [(r as f32 / 255.0 * kr).min(1.0), g as f32 / 255.0 * kg, b as f32 / 255.0 * kb, a as f32 / 255.0]
 }
 pub fn rgb(r: u8, g: u8, b: u8) -> Color {
     rgba(r, g, b, 255)
@@ -139,6 +142,54 @@ impl<'a> Painter<'a> {
     pub fn pop_clip(&mut self) {
         if self.clip.len() > 1 {
             self.clip.pop();
+        }
+    }
+
+    /// Everything drawn until `end_group` is laid out at full size and then shrunk by `s`. Text is made at its final size,
+    /// so it stays sharp.
+    pub fn begin_group(&mut self, s: f32) -> (usize, usize, f32) {
+        let mark = (self.layer.inst.len(), self.shadow_jobs.len(), self.scale);
+        self.scale *= s;
+        mark
+    }
+
+    /// Shrinks what was drawn since `mark` by `s` and moves it down by `dy`.
+    pub fn end_group(&mut self, mark: (usize, usize, f32), s: f32, dy: f32) {
+        self.scale = mark.2;
+        if s == 1.0 && dy == 0.0 {
+            return;
+        }
+        let shrink = |i: &mut Inst| {
+            for (k, v) in i.rect.iter_mut().enumerate() {
+                *v = *v * s + if k == 1 { dy } else { 0.0 };
+            }
+            for (k, v) in i.clip.iter_mut().enumerate() {
+                if v.abs() < 1e8 {
+                    *v = *v * s + if k % 2 == 1 { dy } else { 0.0 };
+                }
+            }
+            let kind = i.p[0];
+            // corner radius, then the stroke's width (an image has its angle there)
+            i.p[1] *= s;
+            if kind != K_IMAGE {
+                i.p[2] *= s;
+            }
+            if kind == K_LINE {
+                i.q = [i.q[0] * s, i.q[1] * s + dy, i.q[2] * s, i.q[3] * s + dy];
+            } else if kind == K_GRAD || kind == K_GLYPH {
+                i.q[0] = i.q[0] * s + dy;
+                i.q[1] = i.q[1] * s + dy;
+            }
+        };
+        self.layer.inst[mark.0..].iter_mut().for_each(shrink);
+        for j in &mut self.shadow_jobs[mark.1..] {
+            j.occluders.inst.iter_mut().for_each(shrink);
+            if let Some(r) = &mut j.receiver {
+                r.inst.iter_mut().for_each(shrink);
+            }
+        }
+        for t in self.shadow_jobs[mark.1..].iter_mut().flat_map(|j| j.terms.iter_mut()) {
+            (t.dx, t.dy, t.blur) = (t.dx * s, t.dy * s, t.blur * s);
         }
     }
 

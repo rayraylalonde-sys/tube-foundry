@@ -125,11 +125,6 @@ pub const EL34: Voicing = Voicing {
     drive: 0.2,
 };
 
-/// The ORIOLE's four EL34s at HALF power: the plate supply about 100 V lower, so the same drive
-/// reaches the knee sooner (less headroom), the supply sags further under load, and the output is
-/// about 1.5 dB quieter at the same peak.
-pub const EL34_HALF: Voicing = Voicing { sag: 0.13, drive: 0.27, out_trim: 0.78, knee: 2.3, ..EL34 };
-
 /// Range and size of the valve table: drive at one grid, in volts either side of zero.
 const TAB_U: f64 = 160.0;
 const TAB_N: usize = 4096;

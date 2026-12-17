@@ -3,14 +3,14 @@
 //!
 //! The convolver splits each IR into blocks of `B` taps. The first block runs directly, sample by
 //! sample, so there is no latency; the rest runs in the frequency domain once per block, sharing one
-//! FFT of the (mono) input across every IR. Each IR has a gain into L and R, smoothed per block, which
-//! is how the built-in cabs crossfade between mic positions.
+//! FFT of the (mono) input across every IR. A new IR set takes over the running input history and fades in.
 //!
 //! The built-in cabs are designed in the frequency domain: the original voicing curve, the mic's EQ at
-//! that position, and dozens of narrow cone-breakup peaks and dips whose depth and frequency shift with
-//! the mic position. Each response is made minimum-phase, then gets filtered cabinet reflections and a
-//! short diffuse tail. Every cab is two speakers (L/R) at four mic positions, each blended with a
-//! ribbon mic, so a cab is 10 IRs.
+//! that position, distance and angle, and dozens of narrow cone-breakup peaks and dips whose depth and
+//! frequency shift with the mic position. Each response is made minimum-phase, then gets filtered cabinet
+//! reflections, the other speakers' bleed and a short diffuse tail. One or two mics (`CabSetup`) stand at the
+//! speakers chosen for them, the further one hearing the cab later, and are blended; the same pair moved on by one
+//! speaker is the right channel.
 
 use super::filters::Biquad;
 use std::f64::consts::PI;
@@ -21,12 +21,73 @@ pub const MAX_LENGTH: usize = 16384;
 const B: usize = 64;
 const BINS: usize = B + 1;
 const LANES: usize = 8;
-/// Mic positions each built-in cab is designed at, evenly spaced from cap (0) to cone (1).
-const POSITIONS: usize = 4;
-/// Share of the ribbon mic in the built-in cabs' dual-mic blend.
-const RIBBON_MIX: f32 = 0.3;
 /// Length of the built-in cab IRs, in seconds.
 const BUILTIN_SECONDS: f64 = 0.045;
+
+/// Mic types (`spec::MICS`).
+const M57: u8 = 0;
+const M421: u8 = 1;
+const M609: u8 = 2;
+const RIBBON: u8 = 3;
+const CONDENSER: u8 = 4;
+
+/// One mic on the cab.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Mic {
+    pub kind: u8,
+    /// 0 = the dust cap's centre .. 1 = the cone's edge.
+    pub pos: f32,
+    /// From the grille.
+    pub cm: f32,
+    /// Off axis, degrees.
+    pub angle: f32,
+}
+
+/// Everything a cab's IRs are built from.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct CabSetup {
+    /// 0..2 and 4 built-in, 3 = user IR.
+    pub model: u8,
+    /// Which of the cab's speakers each mic is on.
+    pub speaker: [u8; 2],
+    pub mic: [Mic; 2],
+    /// Whether the second mic is up, its share of the blend, and its polarity.
+    pub two: bool,
+    pub blend: f32,
+    pub flip: bool,
+}
+
+impl Default for CabSetup {
+    /// The original's pair, a dynamic near the cap's edge with 30% of a ribbon halfway out, each now on its own speaker:
+    /// the ribbon on the left, the dynamic on the right.
+    fn default() -> Self {
+        let m = |kind, pos| Mic { kind, pos, cm: 5.5, angle: 0.0 };
+        CabSetup { model: 0, speaker: [1, 0], mic: [m(RIBBON, 0.5), m(M57, 0.3)], two: true, blend: 0.7, flip: false }
+    }
+}
+
+impl CabSetup {
+    /// With everything that makes no difference set to its default, so it doesn't cause a rebuild.
+    pub fn settled(mut self) -> Self {
+        if self.model == 3 {
+            return CabSetup { model: 3, ..Default::default() };
+        }
+        self.speaker = self.speaker.map(|s| s % speakers(self.model as usize) as u8);
+        if !self.two || self.blend <= 0.0 {
+            (self.two, self.blend, self.flip, self.mic[1], self.speaker[1]) = (false, 0.0, false, Self::default().mic[1], 0);
+        }
+        self
+    }
+}
+
+/// How many speakers a cab model has.
+pub fn speakers(model: usize) -> usize {
+    match model {
+        1 => 2,
+        2 => 1,
+        _ => 4,
+    }
+}
 
 // ------------------------------------------------------------------ FFT
 
@@ -92,14 +153,10 @@ pub struct PreparedIr {
     /// Spectra of each IR's later partitions: `[ir][part][bin]`.
     h_re: Vec<f32>,
     h_im: Vec<f32>,
-    /// Gain of each IR into L and R: what the mic position asks for, and the smoothed value in use.
-    target: Vec<[f32; 2]>,
+    /// Gain of each IR into L and R.
     gain: Vec<[f32; 2]>,
-    /// True for the built-in cabs (mic position crossfades IRs); false for one IR on both sides.
+    /// True for the built-in cabs (the mics are part of the IRs); false for one IR on both sides.
     positional: bool,
-    last_pos: f32,
-    smooth: f32,
-    snap: bool,
     // running state
     fft: Fft,
     hist: Vec<f32>,
@@ -120,20 +177,16 @@ pub struct PreparedIr {
 
 impl PreparedIr {
     /// One IR, the same on both sides.
-    pub fn single(fs: f64, ir: &[f32]) -> Self {
-        Self::build(fs, &[ir.to_vec()], vec![[1.0, 1.0]], false)
+    pub fn single(ir: &[f32]) -> Self {
+        Self::build(&[ir.to_vec()], vec![[1.0, 1.0]], false)
     }
 
-    /// A built-in cab: `POSITIONS` × (L, R) dynamic-mic IRs, then the ribbon mic's (L, R).
-    fn positional(fs: f64, irs: Vec<Vec<f32>>) -> Self {
-        assert_eq!(irs.len(), POSITIONS * 2 + 2);
-        let mut p = Self::build(fs, &irs, vec![[0.0; 2]; irs.len()], true);
-        p.last_pos = -1.0;
-        p.set_mic(0.3);
-        p
+    /// A built-in cab: its left and right IRs.
+    fn stereo(l: Vec<f32>, r: Vec<f32>) -> Self {
+        Self::build(&[l, r], vec![[1.0, 0.0], [0.0, 1.0]], true)
     }
 
-    fn build(fs: f64, irs: &[Vec<f32>], gains: Vec<[f32; 2]>, positional: bool) -> Self {
+    fn build(irs: &[Vec<f32>], gains: Vec<[f32; 2]>, positional: bool) -> Self {
         let n_ir = irs.len();
         let len = irs.iter().map(|v| v.len()).max().unwrap_or(1).clamp(1, MAX_LENGTH);
         let parts = len.div_ceil(B) - 1;
@@ -176,12 +229,8 @@ impl PreparedIr {
             head,
             h_re,
             h_im,
-            target: gains.clone(),
             gain: gains,
             positional,
-            last_pos: 0.0,
-            smooth: (1.0 - (-(B as f64) / (fs.max(1.0) * 0.03)).exp()) as f32,
-            snap: true,
             fft,
             hist: vec![0.0; 2 * B],
             hp: 0,
@@ -202,27 +251,43 @@ impl PreparedIr {
         ir
     }
 
-    /// Points the built-in cab's mic at `pos` (0 = cap .. 1 = cone). No effect on a single IR.
-    fn set_mic(&mut self, pos: f32) {
-        if !self.positional || pos == self.last_pos {
-            return;
+    /// Takes over the running input history of `old`, so a fade from it to this IR set has nothing missing.
+    fn adopt(&mut self, old: &PreparedIr) {
+        self.hist.copy_from_slice(&old.hist);
+        self.hp = old.hp;
+        self.frame.copy_from_slice(&old.frame);
+        self.pos = old.pos;
+        for (a, b) in self.tail.iter_mut().zip(&old.tail) {
+            a.copy_from_slice(b);
         }
-        self.last_pos = pos;
-        let t = pos.clamp(0.0, 1.0) * (POSITIONS - 1) as f32;
-        let k0 = (t as usize).min(POSITIONS - 2);
-        let f = t - k0 as f32;
-        let dynamic = 1.0 - RIBBON_MIX;
-        for k in 0..POSITIONS {
-            let w = dynamic * (if k == k0 { 1.0 - f } else if k == k0 + 1 { f } else { 0.0 });
-            self.target[2 * k] = [w, 0.0];
-            self.target[2 * k + 1] = [0.0, w];
+        if self.parts == old.parts {
+            self.x_re.copy_from_slice(&old.x_re);
+            self.x_im.copy_from_slice(&old.x_im);
+            self.x_pos = old.x_pos;
         }
-        self.target[2 * POSITIONS] = [RIBBON_MIX, 0.0];
-        self.target[2 * POSITIONS + 1] = [0.0, RIBBON_MIX];
-        if self.snap {
-            self.gain.copy_from_slice(&self.target);
-            self.update_kernels();
+    }
+
+    #[inline]
+    fn tick(&mut self, x: f32) -> (f32, f32) {
+        self.hp = (self.hp + 1) % B;
+        self.hist[self.hp] = x;
+        self.hist[self.hp + B] = x;
+        let h = &self.hist[self.hp + 1..self.hp + 1 + B];
+        let (mut al, mut ar) = ([0.0f32; LANES], [0.0f32; LANES]);
+        for ((hc, kl), kr) in h.chunks_exact(LANES).zip(self.kernel[0].chunks_exact(LANES)).zip(self.kernel[1].chunks_exact(LANES)) {
+            for k in 0..LANES {
+                al[k] += hc[k] * kl[k];
+                ar[k] += hc[k] * kr[k];
+            }
         }
+        let out = (al.iter().sum::<f32>() + self.tail[0][self.pos], ar.iter().sum::<f32>() + self.tail[1][self.pos]);
+        self.frame[B + self.pos] = x as f64;
+        self.pos += 1;
+        if self.pos == B {
+            self.pos = 0;
+            self.end_block();
+        }
+        out
     }
 
     /// Blends the direct-form heads with the current gains (reversed, for the dot product).
@@ -241,16 +306,6 @@ impl PreparedIr {
 
     /// A block of input is complete: compute the next block's contribution of every later partition.
     fn end_block(&mut self) {
-        self.snap = false;
-        for (g, t) in self.gain.iter_mut().zip(&self.target) {
-            for c in 0..2 {
-                g[c] += self.smooth * (t[c] - g[c]);
-                if (g[c] - t[c]).abs() < 1e-5 {
-                    g[c] = t[c];
-                }
-            }
-        }
-        self.update_kernels();
         let n = 2 * B;
         if self.parts > 0 {
             // spectrum of [previous block, this block] (overlap-save)
@@ -316,54 +371,61 @@ impl PreparedIr {
 
 pub struct Convolver {
     ir: PreparedIr,
+    /// The IR set being faded out; kept after the fade until the next swap hands it back to be dropped elsewhere.
+    prev: Option<PreparedIr>,
+    /// Share of `prev` in the output, 1 -> 0.
+    fade: f32,
+    /// Whether anything has been played through it yet (the first IR needs no fade).
+    used: bool,
 }
+
+/// Length of the crossfade between two IR sets, in samples.
+const FADE: f32 = 960.0;
 
 impl Default for Convolver {
     fn default() -> Self {
-        Convolver { ir: PreparedIr::single(48000.0, &[1.0]) }
+        Convolver { ir: PreparedIr::single(&[1.0]), prev: None, fade: 0.0, used: false }
     }
 }
 
 impl Convolver {
-    /// Swaps in a new IR set without allocating; returns the old one so it can be dropped elsewhere.
-    pub fn swap(&mut self, ir: PreparedIr) -> PreparedIr {
-        std::mem::replace(&mut self.ir, ir)
+    /// Swaps in a new IR set without allocating, fading over from the current one; returns one that is done with, so
+    /// it can be dropped elsewhere. Wait for `fading()` to end before the next one.
+    pub fn swap(&mut self, mut ir: PreparedIr) -> Option<PreparedIr> {
+        if !self.used {
+            return Some(std::mem::replace(&mut self.ir, ir));
+        }
+        ir.adopt(&self.ir);
+        self.fade = 1.0;
+        self.prev.replace(std::mem::replace(&mut self.ir, ir))
     }
 
-    /// True when the mic position is part of the IRs (built-in cabs) rather than an EQ after them.
+    pub fn fading(&self) -> bool {
+        self.fade > 0.0
+    }
+
+    /// True when the mics are part of the IRs (built-in cabs) rather than an EQ after them.
     pub fn positional(&self) -> bool {
         self.ir.positional
     }
 
-    /// Mic position for the built-in cabs (0 = cap .. 1 = cone), crossfaded smoothly.
-    pub fn set_mic(&mut self, pos: f32) {
-        self.ir.set_mic(pos);
-    }
-
     /// Mono in, stereo out.
     pub fn process(&mut self, input: &[f32], l: &mut [f32], r: &mut [f32]) {
-        let ir = &mut self.ir;
+        self.used = true;
         for i in 0..input.len() {
-            let x = input[i];
-            ir.hp = (ir.hp + 1) % B;
-            ir.hist[ir.hp] = x;
-            ir.hist[ir.hp + B] = x;
-            let h = &ir.hist[ir.hp + 1..ir.hp + 1 + B];
-            let (mut al, mut ar) = ([0.0f32; LANES], [0.0f32; LANES]);
-            for ((hc, kl), kr) in h.chunks_exact(LANES).zip(ir.kernel[0].chunks_exact(LANES)).zip(ir.kernel[1].chunks_exact(LANES)) {
-                for k in 0..LANES {
-                    al[k] += hc[k] * kl[k];
-                    ar[k] += hc[k] * kr[k];
+            let (mut a, mut b) = self.ir.tick(input[i]);
+            if self.fade > 0.0 {
+                if let Some(p) = self.prev.as_mut() {
+                    let (pa, pb) = p.tick(input[i]);
+                    // raised cosine
+                    let w = 0.5 - 0.5 * (std::f32::consts::PI * self.fade).cos();
+                    a += w * (pa - a);
+                    b += w * (pb - b);
                 }
+                self.fade = (self.fade - 1.0 / FADE).max(0.0);
             }
-            l[i] = al.iter().sum::<f32>() + ir.tail[0][ir.pos];
-            r[i] = ar.iter().sum::<f32>() + ir.tail[1][ir.pos];
-            ir.frame[B + ir.pos] = x as f64;
-            ir.pos += 1;
-            if ir.pos == B {
-                ir.pos = 0;
-                ir.end_block();
-            }
+            l[i] = a;
+            r[i] = b;
         }
     }
 }
@@ -532,8 +594,13 @@ fn breakup_modes(fs: f64, model: usize, speaker: usize, jitter: f64) -> Vec<Mode
         .collect()
 }
 
-/// The filters for one mic on one speaker. `pos` is the mic position (0 = cap .. 1 = cone).
-fn mic_filters(fs: f64, model: usize, speaker: usize, pos: f64, ribbon: bool) -> Vec<Biquad> {
+/// The filters for one mic on one speaker.
+fn mic_filters(fs: f64, model: usize, speaker: usize, mic: &Mic, steep: bool) -> Vec<Biquad> {
+    let pos = mic.pos.clamp(0.0, 1.0) as f64;
+    // distance in units of 30 cm past the grille, and how much of it is beyond ordinary close miking
+    let d = ((mic.cm as f64 - 1.0) / 30.0).max(0.0);
+    let far = (d - 0.15).clamp(0.0, 2.0);
+    let off = (mic.angle as f64 / 45.0).clamp(0.0, 1.5);
     let jitter = if model == 2 { 0.45 } else { 1.0 }; // the 1x12's "two speakers" are one speaker, two mics
     let mut v: Vec<Biquad> = voicing(fs, model).to_vec();
     let mut add = |set: &dyn Fn(&mut Biquad)| {
@@ -541,24 +608,70 @@ fn mic_filters(fs: f64, model: usize, speaker: usize, pos: f64, ribbon: bool) ->
         set(&mut b);
         v.push(b);
     };
+    if steep {
+        // 4x12 CLOSED: the cliff above 6 kHz measured on recordings of a real closed-back 4x12 (6 -> 7.5 kHz falls about
+        // 25 dB there, 8 dB in the V30 cab's voicing; nothing below 6 kHz moves)
+        add(&|b| b.peak(fs, 6195.0, 2.62, 6.0));
+        add(&|b| b.peak(fs, 6780.0, 9.0, -11.9));
+        add(&|b| b.peak(fs, 7626.0, 2.99, -14.8));
+    }
     // speaker-to-speaker variation in the low resonance and the midrange
     let mut spk = Rng(0xA11C_E000 ^ (model as u64 * 31 + speaker as u64 * 7 + 3));
     let (fr, gr) = (110.0 * (1.0 + 0.06 * jitter * spk.bi()), 1.0 * jitter * spk.bi());
     let (fm, gm) = (700.0 + 700.0 * spk.next(), 1.5 * jitter * spk.bi());
     add(&|b| b.peak(fs, fr, 2.0, gr));
     add(&|b| b.peak(fs, fm, 1.5, gm));
-    let (pos, scale) = if ribbon {
-        // a ribbon a little further back: smooth top, fuller lows, sees the cone more evenly
-        add(&|b| b.low_shelf(fs, 160.0, 2.0));
-        add(&|b| b.high_shelf(fs, 3500.0, -4.5));
-        add(&|b| b.low_pass(fs, 8500.0, 0.6));
-        (0.5, 0.55)
-    } else {
-        // the dynamic mic's EQ at this position, as before: cap = bright, cone = dark
-        add(&|b| b.high_shelf(fs, 2500.0, 2.5 - 10.0 * pos));
-        add(&|b| b.low_pass(fs, (16000.0 - 9000.0 * pos).min(0.45 * fs), 0.7));
-        (pos, 1.0)
-    };
+
+    // the mic's own response, and what its place on the cone does: cap = bright, cone = dark
+    let place = |p: f64| (2.5 - 10.0 * p, (16000.0 - 9000.0 * p).min(0.45 * fs));
+    let mut scale = 1.0;
+    match mic.kind {
+        RIBBON => {
+            // smooth top, fuller lows, and it sees the cone more evenly
+            add(&|b| b.low_shelf(fs, 160.0, 2.0));
+            add(&|b| b.high_shelf(fs, 3500.0, -4.5));
+            add(&|b| b.high_shelf(fs, 2500.0, -6.0 * (pos - 0.5)));
+            add(&|b| b.low_pass(fs, 8500.0, 0.6));
+            scale = 0.55;
+        }
+        kind => {
+            let (shelf, lp) = place(pos);
+            add(&|b| b.high_shelf(fs, 2500.0, shelf));
+            add(&|b| b.low_pass(fs, lp, 0.7));
+            match kind {
+                M421 => {
+                    // fuller low mids and a wider, less peaky top than the 57
+                    add(&|b| b.peak(fs, 180.0, 0.8, 2.0));
+                    add(&|b| b.peak(fs, 550.0, 1.0, 1.0));
+                    add(&|b| b.peak(fs, 3200.0, 1.2, -2.0));
+                    add(&|b| b.peak(fs, 5000.0, 1.5, 1.0));
+                    scale = 0.9;
+                }
+                M609 => {
+                    // made to lie flat on the grille: forward mids, rounded top
+                    add(&|b| b.low_shelf(fs, 140.0, -1.5));
+                    add(&|b| b.peak(fs, 1800.0, 1.0, 1.5));
+                    add(&|b| b.peak(fs, 3000.0, 1.4, 0.5));
+                    add(&|b| b.high_shelf(fs, 4200.0, -3.5));
+                    scale = 0.95;
+                }
+                CONDENSER => {
+                    // flat and extended: no presence hump, deeper lows, more air
+                    add(&|b| b.low_shelf(fs, 100.0, 1.5));
+                    add(&|b| b.peak(fs, 2800.0, 1.0, -2.0));
+                    add(&|b| b.high_shelf(fs, 7000.0, 3.0));
+                }
+                _ => debug_assert_eq!(kind, M57),
+            }
+        }
+    }
+    // proximity effect: it fades with distance, quickly at first
+    add(&|b| b.low_shelf(fs, 180.0, if d <= 1.0 { 3.5 - 8.0 * d } else { -4.5 - 1.4 * (d - 1.0) }));
+    // pulled back, the harshness smooths out; turned off axis, the beam misses the mic and the fizz goes
+    add(&|b| b.high_shelf(fs, 3000.0, -3.0 * far));
+    add(&|b| b.high_shelf(fs, 2800.0, -5.0 * off));
+    add(&|b| b.peak(fs, 4500.0, 1.2, -2.0 * off));
+    let scale = scale * (1.0 - 0.3 * far.min(1.0)) * (1.0 - 0.3 * off.min(1.0));
     for m in breakup_modes(fs, model, speaker, jitter) {
         let a = PI * (m.k * pos + m.ph);
         let f = (m.f * (1.0 + 0.025 * a.sin())).min(0.45 * fs);
@@ -566,6 +679,18 @@ fn mic_filters(fs: f64, model: usize, speaker: usize, pos: f64, ribbon: bool) ->
         add(&|b| b.peak(fs, f, m.q, g));
     }
     v
+}
+
+/// What a mic hears of the neighbouring speakers beyond what it picks up when close: delay (s) and gain.
+fn bleed(model: usize, cm: f64) -> (f64, f64) {
+    let rel = |cm: f64| (cm + 3.0) / ((cm + 3.0).powi(2) + 900.0).sqrt();
+    let k = match speakers(model) {
+        4 => 0.7, // two of them, about 30 cm off
+        2 => 0.5,
+        _ => 0.0,
+    };
+    let r = cm + 3.0;
+    (((r * r + 900.0).sqrt() - r) / 34300.0, k * (rel(cm) - rel(5.5)).max(0.0))
 }
 
 /// The minimum-phase impulse response with the magnitude of `filters`, `len` samples long.
@@ -607,7 +732,7 @@ fn min_phase_ir(fs: f64, filters: &[Biquad], len: usize) -> Vec<f64> {
 }
 
 /// Cabinet reflections (dulled by the box) and a short diffuse tail, seeded per IR.
-fn add_cabinet(fs: f64, model: usize, h: &[f64], seed: u64) -> Vec<f32> {
+fn add_cabinet(fs: f64, model: usize, h: &[f64], seed: u64, bleed: (f64, f64)) -> Vec<f32> {
     let len = h.len();
     let mut out = h.to_vec();
     let mut refl = |delay_s: f64, gain: f64, lp_hz: f64| {
@@ -622,6 +747,9 @@ fn add_cabinet(fs: f64, model: usize, h: &[f64], seed: u64) -> Vec<f32> {
     refl(0.0013, -0.10, 2500.0);
     if model == 2 {
         refl(0.0024, 0.14, 1800.0); // open back: the wall behind the cab
+    }
+    if bleed.1 > 0.0 {
+        refl(bleed.0, bleed.1, 3000.0); // the other speakers, heard well off axis
     }
     let peak = h.iter().fold(0.0f64, |m, v| m.max(v.abs()));
     let mut rng = Rng(seed);
@@ -656,46 +784,83 @@ fn reference_power(fs: f64, model: usize) -> f64 {
     sum / count / peak
 }
 
-/// The 10 IRs of a built-in cab, in the order `PreparedIr::positional` expects.
-fn builtin_cab(fs: f64, model: usize) -> Vec<Vec<f32>> {
-    let len = (fs * BUILTIN_SECONDS) as usize;
-    let one = |speaker: usize, pos: f64, ribbon: bool, seed: u64| {
-        let h = min_phase_ir(fs, &mic_filters(fs, model, speaker, pos, ribbon), len);
-        add_cabinet(fs, model, &h, seed ^ (model as u64 * 0x1000 + speaker as u64 * 0x100))
-    };
-    let mut irs = Vec::with_capacity(POSITIONS * 2 + 2);
-    for k in 0..POSITIONS {
-        let pos = k as f64 / (POSITIONS - 1) as f64;
-        for s in 0..2 {
-            irs.push(one(s, pos, false, 0xD1A0 + k as u64));
-        }
+/// `h` delayed by a fraction of a sample (cubic interpolation).
+fn delayed(h: &[f32], samples: f64) -> Vec<f32> {
+    if samples < 1e-6 {
+        return h.to_vec();
     }
-    for s in 0..2 {
-        irs.push(one(s, 0.5, true, 0x41BB));
-    }
-    // one gain for the whole cab: the default mic position's blend gets the average loudness the
-    // old (voicing-only) cab had, so presets keep their level
-    let mix: Vec<f32> = irs[2].iter().zip(&irs[2 * POSITIONS]).map(|(d, r)| d * (1.0 - RIBBON_MIX) + r * RIBBON_MIX).collect();
-    // (the trim takes back what the breakup peaks add on real playing, measured on the presets)
-    const TRIM: [f64; 3] = [0.87, 0.79, 0.785];
-    let g = (TRIM[model] * (reference_power(fs, model) / band_stats(&mix, fs).1).sqrt()) as f32;
-    for ir in irs.iter_mut() {
-        ir.iter_mut().for_each(|v| *v *= g);
-    }
-    irs
+    let (n, f) = (samples.floor() as isize, samples.fract() as f32);
+    let at = |i: isize| if i >= 0 && (i as usize) < h.len() { h[i as usize] } else { 0.0 };
+    (0..h.len() as isize)
+        .map(|i| {
+            let (a, b, c, d) = (at(i - n + 1), at(i - n), at(i - n - 1), at(i - n - 2));
+            // Lagrange through the four samples round the point `f` after `b`
+            -f * (1.0 - f) * (2.0 - f) / 6.0 * a + (1.0 + f) * (1.0 - f) * (2.0 - f) / 2.0 * b + (1.0 + f) * f * (2.0 - f) / 2.0 * c
+                - (1.0 + f) * f * (1.0 - f) / 6.0 * d
+        })
+        .collect()
 }
 
-/// Builds the IR set for a cab model: 0..2 built-in, 3 = the user IR (falls back to model 0).
-pub fn build_cab(fs: f64, model: usize, user: Option<(&[f32], u32)>) -> PreparedIr {
-    match (model, user) {
-        (3, Some((data, rate))) => {
-            let mut ir = resample(data, rate, fs as u32);
-            ir.truncate(MAX_LENGTH);
-            normalize(&mut ir, fs);
-            PreparedIr::single(fs, &ir)
-        }
-        _ => PreparedIr::positional(fs, builtin_cab(fs, model.min(2))),
+/// The left and right IRs of a built-in cab with its mics.
+fn builtin_cab(fs: f64, s: &CabSetup) -> [Vec<f32>; 2] {
+    // the closed 4x12 is the V30 cab with a real one's steep top
+    let (model, steep) = if s.model as usize == CLOSED { (0, true) } else { ((s.model as usize).min(2), false) };
+    let len = (fs * BUILTIN_SECONDS) as usize;
+    let n_spk = speakers(model).max(2); // (the 1x12's right channel is a second spot on its one speaker)
+    let one = |speaker: usize, m: &Mic| {
+        let h = min_phase_ir(fs, &mic_filters(fs, model, speaker, m, steep), len);
+        let seed = 0xD1A0 + m.kind as u64 * 0x10 + (model as u64 * 0x1000 + speaker as u64 * 0x100);
+        add_cabinet(fs, model, &h, seed, bleed(model, m.cm as f64))
+    };
+    let mics = if s.two { 2 } else { 1 };
+    let b = if s.two { s.blend.clamp(0.0, 1.0) } else { 0.0 };
+    let near = s.mic[..mics].iter().map(|m| m.cm).fold(f32::MAX, f32::min);
+    // each mic's two IRs at the same loudness, as an engineer sets the faders before blending
+    let sets: Vec<[Vec<f32>; 2]> = s.mic[..mics]
+        .iter()
+        .zip(s.speaker)
+        .map(|(m, spk)| {
+            let mut p = [0, 1].map(|c| one((spk as usize + c) % n_spk, m));
+            let g = (1.0 / band_stats(&p[0], fs).1).sqrt() as f32;
+            p.iter_mut().for_each(|h| h.iter_mut().for_each(|v| *v *= g));
+            p
+        })
+        .collect();
+    let share = [1.0 - b, b];
+    // the level is set with both mics in step, so flipping one or moving it is heard for what it does
+    let mut sum = vec![0.0f32; len];
+    for (p, g) in sets.iter().zip(share) {
+        sum.iter_mut().zip(&p[0]).for_each(|(o, v)| *o += g * v);
     }
+    // (the trim takes back what the breakup peaks add on real playing, measured on the presets)
+    const TRIM: [f64; 3] = [0.87, 0.79, 0.785];
+    let g = (TRIM[model] * (reference_power(fs, model) / band_stats(&sum, fs).1).sqrt()) as f32;
+    std::array::from_fn(|c| {
+        let mut out = vec![0.0f32; len];
+        for (k, p) in sets.iter().enumerate() {
+            let sign = if k == 1 && s.flip { -1.0 } else { 1.0 };
+            let late = (s.mic[k].cm - near) as f64 / 34300.0 * fs;
+            for (o, v) in out.iter_mut().zip(delayed(&p[c], late)) {
+                *o += g * sign * share[k] * v;
+            }
+        }
+        out
+    })
+}
+
+/// The cab model with the steep top.
+pub const CLOSED: usize = 4;
+
+/// Builds the IR set for a cab (the user IR falls back to model 0 when there is none).
+pub fn build_cab(fs: f64, setup: &CabSetup, user: Option<(&[f32], u32)>) -> PreparedIr {
+    if let (3, Some((data, rate))) = (setup.model, user) {
+        let mut ir = resample(data, rate, fs as u32);
+        ir.truncate(MAX_LENGTH);
+        normalize(&mut ir, fs);
+        return PreparedIr::single(&ir);
+    }
+    let [l, r] = builtin_cab(fs, setup);
+    PreparedIr::stereo(l, r)
 }
 
 #[cfg(test)]
@@ -715,7 +880,7 @@ mod tests {
         let mut hp = h.clone();
         hp.resize(1100, 0.0);
         let mut c = Convolver::default();
-        c.swap(PreparedIr::single(48000.0, &hp));
+        c.swap(PreparedIr::single(&hp));
         let (mut l, mut r) = (vec![0.0; x.len()], vec![0.0; x.len()]);
         let mut off = 0;
         for chunk in [1usize, 63, 64, 65, 200, 7].iter().cycle() {
@@ -733,25 +898,95 @@ mod tests {
         }
     }
 
+    fn response(h: &[f32], f: f64) -> f64 {
+        let w = 2.0 * PI * f / 48000.0;
+        let (re, im) = h.iter().enumerate().fold((0.0, 0.0), |(a, b), (i, &v)| (a + v as f64 * (w * i as f64).cos(), b + v as f64 * (w * i as f64).sin()));
+        10.0 * (re * re + im * im).log10()
+    }
+
+    /// Average level in dB between two frequencies.
+    fn band(h: &[f32], lo: f64, hi: f64) -> f64 {
+        let n = 60;
+        10.0 * ((0..n).map(|i| 10f64.powf(response(h, lo * (hi / lo).powf(i as f64 / n as f64)) / 10.0)).sum::<f64>() / n as f64).log10()
+    }
+
     #[test]
     fn builtin_cabs_are_stereo_and_sane() {
-        for model in 0..3 {
-            let mut c = Convolver::default();
-            c.swap(build_cab(48000.0, model, None));
-            assert!(c.positional());
-            let mut x = vec![0.0f32; 4800];
-            x[0] = 1.0;
+        for model in [0u8, 1, 2, 4] {
             for pos in [0.0f32, 0.3, 1.0] {
-                c.set_mic(pos);
-                let (mut l, mut r) = (vec![0.0; x.len()], vec![0.0; x.len()]);
-                c.process(&x, &mut l, &mut r);
-                let pk = band_peak(&l, 48000.0);
-                assert!(pk > 0.3 && pk < 3.0, "model {model} pos {pos}: peak {pk}");
-                let diff: f32 = l.iter().zip(&r).map(|(a, b)| (a - b).abs()).sum();
-                assert!(diff > 1e-3, "L and R should differ");
-                assert!(l.iter().chain(&r).all(|v| v.is_finite()));
+                for kind in 0..5 {
+                    let mut s = CabSetup { model, ..Default::default() };
+                    s.mic[0].pos = pos;
+                    s.mic[0].kind = kind;
+                    let [l, r] = builtin_cab(48000.0, &s);
+                    let pk = band_peak(&l, 48000.0);
+                    assert!(pk > 0.3 && pk < 3.0, "model {model} pos {pos} mic {kind}: peak {pk}");
+                    let diff: f32 = l.iter().zip(&r).map(|(a, b)| (a - b).abs()).sum();
+                    assert!(diff > 1e-3, "L and R should differ");
+                    assert!(l.iter().chain(&r).all(|v| v.is_finite()));
+                }
             }
         }
+    }
+
+    #[test]
+    fn mics_do_what_mics_do() {
+        let solo = |f: &dyn Fn(&mut Mic)| {
+            let mut s = CabSetup { model: 4, two: false, blend: 0.0, ..Default::default() };
+            s.mic[0] = Mic { kind: M57, pos: 0.3, cm: 5.5, angle: 0.0 };
+            f(&mut s.mic[0]);
+            builtin_cab(48000.0, &s)[0].clone()
+        };
+        // top (2.5-6k) and bottom (80-160) against the middle
+        let tilt = |h: &[f32]| (band(h, 2500.0, 6000.0) - band(h, 400.0, 1200.0), band(h, 80.0, 160.0) - band(h, 400.0, 1200.0));
+        let cap = tilt(&solo(&|m| m.pos = 0.0));
+        let seam = tilt(&solo(&|_| ()));
+        let cone = tilt(&solo(&|m| m.pos = 1.0));
+        let off = tilt(&solo(&|m| m.angle = 45.0));
+        let close = tilt(&solo(&|m| m.cm = 1.0));
+        let back = tilt(&solo(&|m| m.cm = 40.0));
+        println!("cap {cap:.1?} seam {seam:.1?} cone {cone:.1?} | 45 deg {off:.1?} | 1 cm {close:.1?} 40 cm {back:.1?}");
+        for k in 0..5u8 {
+            println!("mic {k}: {:.1?}", tilt(&solo(&|m| m.kind = k)));
+        }
+        assert!(cap.0 > seam.0 + 1.5 && seam.0 > cone.0 + 3.0, "the cap is brightest, the cone darkest");
+        assert!(off.0 < seam.0 - 3.0, "off axis tames the top");
+        assert!(back.0 < seam.0 - 0.8, "pulled back is smoother");
+        assert!(close.1 > back.1 + 3.0, "closer has more bass");
+    }
+
+    #[test]
+    fn flipping_the_second_mic_thins_the_lows() {
+        let mut s = CabSetup { model: 4, blend: 0.5, ..Default::default() };
+        let a = band(&builtin_cab(48000.0, &s)[0], 80.0, 250.0);
+        s.flip = true;
+        let b = band(&builtin_cab(48000.0, &s)[0], 80.0, 250.0);
+        println!("in phase {a:.1} dB, flipped {b:.1} dB");
+        assert!(b < a - 6.0);
+    }
+
+    #[test]
+    fn changing_a_mic_while_playing_does_not_click() {
+        let setups = [0.0f32, 0.5, 1.0].map(|p| {
+            let mut s = CabSetup { model: 4, ..Default::default() };
+            s.mic[0].pos = p;
+            s
+        });
+        let mut c = Convolver::default();
+        c.swap(build_cab(48000.0, &setups[0], None));
+        let x: Vec<f32> = (0..24000).map(|i| 0.3 * (2.0 * PI * 110.0 * i as f64 / 48000.0).sin() as f32).collect();
+        let (mut l, mut r) = (vec![0.0; x.len()], vec![0.0; x.len()]);
+        for (k, (xc, (lc, rc))) in x.chunks(50).zip(l.chunks_mut(50).zip(r.chunks_mut(50))).enumerate() {
+            if k % 60 == 59 && !c.fading() {
+                c.swap(build_cab(48000.0, &setups[(k / 60) % 3], None));
+            }
+            c.process(xc, lc, rc);
+        }
+        // a click is a step: the second difference of a 110 Hz tone is tiny
+        let step = l[4000..].windows(3).map(|w| (w[2] - 2.0 * w[1] + w[0]).abs()).fold(0.0f32, f32::max);
+        let peak = l[4000..].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        println!("largest second difference {step:.5}, peak {peak:.3}");
+        assert!(step < 0.004 * peak, "click: {step} at peak {peak}");
     }
 
     #[test]

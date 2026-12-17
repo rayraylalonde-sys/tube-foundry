@@ -163,8 +163,13 @@ impl Rig {
     }
 
     /// Installs a cab IR (built off the audio thread); returns the old one to drop elsewhere.
-    pub fn swap_cab(&mut self, ir: PreparedIr) -> PreparedIr {
+    pub fn swap_cab(&mut self, ir: PreparedIr) -> Option<PreparedIr> {
         self.cab.swap(ir)
+    }
+
+    /// True while the cab is still fading over to the last IR installed.
+    pub fn cab_fading(&self) -> bool {
+        self.cab.fading()
     }
 
     fn update_mic(&mut self, st: &RigState) {
@@ -176,10 +181,9 @@ impl Rig {
             let [a, b] = f;
             b.copy_coefs(a);
         }
-        self.cab.set_mic(c.mic_pos);
         if c.mic_pos != self.last_mic[0] {
             self.last_mic[0] = c.mic_pos;
-            // only for user IRs and the acoustic channel: the built-in cabs are designed per position
+            // only for user IRs and the acoustic channel: the built-in cabs have their mics in the IR
             let p = c.mic_pos as f64;
             set(&mut self.mic_shelf, |b| b.high_shelf(fs, 2500.0, 2.5 - 10.0 * p)); // cap = bright, cone = dark
             set(&mut self.mic_lp, |b| b.low_pass(fs, 16000.0 - 9000.0 * p, 0.7));
@@ -187,7 +191,7 @@ impl Rig {
         if c.distance != self.last_mic[1] {
             self.last_mic[1] = c.distance;
             let d = c.distance as f64;
-            set(&mut self.proximity, |b| b.low_shelf(fs, 180.0, 3.5 - 8.0 * d)); // proximity effect fades with distance
+            set(&mut self.proximity, |b| b.low_shelf(fs, 180.0, if d <= 1.0 { 3.5 - 8.0 * d } else { -4.5 - 1.4 * (d - 1.0) })); // proximity effect fades with distance
         }
         if c.low_cut != self.last_mic[2] {
             self.last_mic[2] = c.low_cut;
@@ -215,8 +219,10 @@ impl Rig {
 
     fn process_chunk(&mut self, input: &[f32], l: &mut [f32], r: &mut [f32], st: &RigState, muted: bool) {
         let n = input.len();
-        let t_in = db(-12.0 + 24.0 * st.input as f64);
-        let t_out = if st.output < 0.001 || muted { 0.0 } else { db(-40.0 + 46.0 * st.output as f64) };
+        // the amp is always driven at the guitar's own level; INPUT is applied at the far end, so it can't change the crunch
+        let t_in = db(spec::guitar_db(st.guitar) as f64);
+        let loud = spec::loudness(st.input, st.guitar);
+        let t_out = if st.output < 0.001 || muted { 0.0 } else { db(-40.0 + 46.0 * st.output as f64) * loud };
         let gate_thr = if st.gate < 0.01 { 0.0 } else { db(-80.0 + 50.0 * st.gate as f64) };
 
         // input gain, DC/rumble block, noise gate, base-rate pedals (compressor)
@@ -269,7 +275,7 @@ impl Rig {
         if st.cab.enabled {
             let fs = self.sample_rate;
             let mic_eq = acoustic || !self.cab.positional();
-            let room_mix = st.cab.distance as f64 * 0.3;
+            let room_mix = (st.cab.distance as f64).min(1.4) * 0.3;
             for i in 0..n {
                 let (xl, xr) = (l[i] as f64, r[i] as f64);
                 self.room.write(0.5 * (xl + xr));
@@ -278,8 +284,9 @@ impl Rig {
                 for (c, (x, e)) in [(xl, el), (xr, erl)].into_iter().enumerate() {
                     let [a0, a1] = &mut self.room_ap[c];
                     let e = a1.process(a0.process(self.room_lp[c].low_pass(e)));
-                    let mut y = self.proximity[c].process(x + room_mix * e);
+                    let mut y = x + room_mix * e;
                     if mic_eq {
+                        y = self.proximity[c].process(y);
                         y = self.mic_lp[c].process(self.mic_shelf[c].process(y));
                     }
                     let y = self.high_cut[c].process(self.low_cut[c].process(y)) as f32;
@@ -313,9 +320,66 @@ impl Rig {
             pr = pr.max(r[i].abs());
         }
         let m = &mut self.meters;
-        m.input = in_pk.max(m.input * 0.85);
-        m.out_l = pl.max(m.out_l * 0.85);
-        m.out_r = pr.max(m.out_r * 0.85);
+        // up at once, down 20 dB a second whatever the block size, so a pick's peak stays long enough to be seen
+        let fall = 10f32.powf(-(n as f32) / self.sample_rate as f32);
+        m.input = (in_pk * loud as f32).max(m.input * fall);
+        m.out_l = pl.max(m.out_l * fall);
+        m.out_r = pr.max(m.out_r * fall);
     }
 }
 
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// A decaying chord through the preset, with INPUT and the guitar's level where told (`None`: settings from before 1.1).
+    fn play(preset: &str, input: f32, guitar: Option<f32>) -> Vec<f32> {
+        const FS: f64 = 48000.0;
+        let mut m: HashMap<String, f32> = crate::presets::factory(preset).unwrap();
+        m.extend([("global.INPUT".to_string(), input), ("global.GATE".to_string(), 0.0), ("global.OUTPUT".to_string(), 0.5), ("cab.ON".to_string(), 0.0)]);
+        m.extend(guitar.map(|g| ("global.GUITAR".to_string(), g)));
+        let st = RigState::from_map(&m);
+        let mut rig = Rig::new(FS, &st, 512);
+        let dry: Vec<f32> = (0..96000).map(|i| { let t = i as f64 / FS; (0.25 * (-1.5 * t).exp() * [110.0, 164.8, 220.0].iter().map(|f| (std::f64::consts::TAU * f * t).sin()).sum::<f64>()) as f32 }).collect();
+        let (mut l, mut r) = (vec![0.0; dry.len()], vec![0.0; dry.len()]);
+        for k in (0..dry.len()).step_by(512) {
+            let e = (k + 512).min(dry.len());
+            let (a, b) = (&mut l[k..e], &mut r[k..e]);
+            rig.process(&dry[k..e], a, b, &st, false);
+        }
+        l.split_off(24000)
+    }
+
+    fn rms(x: &[f32]) -> f64 {
+        (x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / x.len() as f64).sqrt()
+    }
+
+    #[test]
+    fn input_only_changes_the_loudness() {
+        for preset in ["Blackiron Crunch", "Molten Lead", "Molten Clean", "Acoustic 1"] {
+            let at = play(preset, 0.2, Some(0.2));
+            // the same sound exactly as 1.0 made with INPUT there
+            assert_eq!(at, play(preset, 0.2, None), "{preset}");
+            for input in [0.02f32, 0.1, 0.6, 1.0] {
+                let x = play(preset, input, Some(0.2));
+                let g = rms(&x) / rms(&at);
+                let off: Vec<f32> = x.iter().zip(&at).map(|(a, b)| a - (*b as f64 * g) as f32).collect();
+                let diff = 20.0 * (rms(&off) / rms(&x)).log10();
+                assert!((g / crate::spec::loudness(input, 0.2) - 1.0).abs() < 0.02, "{preset} {input}: {g}");
+                assert!(diff < -60.0, "{preset} at {input} sounds different: {diff:.1} dB");
+            }
+            assert!(rms(&play(preset, 0.0, Some(0.2))) == 0.0);
+        }
+    }
+
+    #[test]
+    fn loudness_is_smooth_and_rises() {
+        for g in [0.0f32, 0.195, 0.5, 1.0] {
+            assert!((crate::spec::loudness(g, g) - 1.0).abs() < 1e-9);
+            let v: Vec<f64> = (0..=100).map(|i| crate::spec::loudness(i as f32 / 100.0, g)).collect();
+            assert!(v.windows(2).all(|w| w[1] >= w[0]), "{g}");
+        }
+    }
+}

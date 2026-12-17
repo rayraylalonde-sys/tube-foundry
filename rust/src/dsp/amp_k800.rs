@@ -33,13 +33,22 @@ const OUT_SCALE: f64 = 1.0 / 150.0;
 /// and the bright cap across the top of the pot.
 const POT: f64 = 1e6;
 const RS: f64 = 470e3;
-const C_PEAKER: f64 = 470e-12;
-const C_BRIGHT: f64 = 1e-9;
+const C_PEAKER: f64 = 220e-12;
+/// (The original's 1 nF cap here is what makes low PREAMP settings thin and fizzy: it lets mostly treble into the
+/// clipping stages. 100 pF is the usual cure.)
+const C_BRIGHT: f64 = 100e-12;
 
 /// Cathode follower: how far the plate before it can fall (volts) before the follower cuts off
 /// (its idle current into the tone stack's load), and how far it can rise before it meets the supply.
-const CF_DOWN: f64 = 75.0;
-const CF_UP: f64 = 110.0;
+const CF_DOWN: f64 = 105.0;
+const CF_UP: f64 = 125.0;
+
+/// PREAMP knob (0..1) -> the turn of the original pot. The original is done distorting by a third of its
+/// travel; this spreads that third over the whole knob: clean at 1-2, fuller at 3-4, the edge of breakup
+/// at 5-6, overdriven at 7-8 and heavy at 9-10.
+fn turn(knob: f64) -> f64 {
+    0.10 + 0.46 * knob.clamp(0.0, 1.0).powf(1.7)
+}
 
 /// Smooth limit of `x` to `lim`, sharpness `p` (higher = harder knee).
 #[inline]
@@ -74,7 +83,7 @@ impl K800 {
             // cold clipper, behind the 470k and the PREAMP pot (`set` replaces rs and rg)
             st(Circuit { vb: 300.0, rp: 100e3, rk: 10e3, ck: 0.0, ro: 38e3, cc: 22e-9, rs: RS, rg: POT, rgs: 0.0, cm: 20e-12, plate_lp: 0.0 }),
             // third stage, behind the 470k / 470k divider; its plate drives the cathode follower
-            st(Circuit { vb: 310.0, rp: 100e3, rk: 820.0, ck: 0.68e-6, ro: 91e3, cc: 22e-9, rs: 470e3, rg: 470e3, rgs: 0.0, cm: 110e-12, plate_lp: 0.0 }),
+            st(Circuit { vb: 310.0, rp: 100e3, rk: 820.0, ck: 0.68e-6, ro: 91e3, cc: 22e-9, rs: 470e3, rg: 330e3, rgs: 0.0, cm: 110e-12, plate_lp: 7500.0 }),
         ];
         let mut dc = OnePole::default();
         dc.set_low_pass(fs, 10.0);
@@ -124,7 +133,7 @@ impl K800 {
         }
         if (self.gain - prev).abs() > 1e-7 {
             // audio-taper pot: the wiper's share of the track
-            self.set_pot(self.gain.clamp(0.0, 1.0).powf(2.2).max(0.002));
+            self.set_pot(turn(self.gain).powf(2.2).max(0.002));
         }
     }
 
@@ -136,7 +145,7 @@ impl K800 {
         let v = self.stages[1].process(self.caps.process(self.bright.process(v)));
         let v = self.stages[2].process(v);
         // cathode follower: cuts off hard on the way down, soft against the supply on the way up
-        let v = if v < 0.0 { knee(v, CF_DOWN, 6.0) } else { knee(v, CF_UP, 2.5) };
+        let v = if v < 0.0 { knee(v, CF_DOWN, 2.6) } else { knee(v, CF_UP, 2.2) };
         self.dc.high_pass(v) * OUT_SCALE
     }
 }
@@ -186,7 +195,7 @@ mod tests {
         };
         let (low, high) = (tilt(0.25), tilt(1.0));
         println!("3 kHz over 200 Hz: {low:.1} dB at PREAMP 2.5, {high:.1} dB at 10");
-        assert!(low > high + 3.0);
+        assert!(low > high + 1.0 && low < high + 3.0, "a lift, not a fizz");
     }
 
     #[test]
@@ -216,9 +225,9 @@ mod tests {
 
     #[test]
     fn clipping_is_asymmetric() {
-        // a crunch setting: PREAMP at 4, picked moderately
+        // a crunch setting: PREAMP at 6.5, picked moderately
         let mut k = K800::new(FS);
-        k.set(0.4, false, false, 256, 48000.0);
+        k.set(0.65, false, false, 256, 48000.0);
         let (mut lo, mut hi) = (f64::MAX, f64::MIN);
         let (mut h2c, mut h2s, mut h1c, mut h1s) = (0.0, 0.0, 0.0, 0.0);
         let f = 220.0;
@@ -239,6 +248,33 @@ mod tests {
         println!("driven: +{hi:.2} / {lo:.2}, 2nd harmonic {h2:.1} dB");
         assert!(hi < 2.0 && lo > -2.0);
         assert!(h2 > -30.0, "a 2203-style preamp keeps a clear 2nd harmonic at crunch settings");
+    }
+
+    /// PREAMP builds up over its whole travel: clean at 2, the edge of breakup at 5, overdriven at 8, heavy at 10, and
+    /// still moving at every step.
+    #[test]
+    fn preamp_builds_up_over_the_whole_knob() {
+        let thd = |g: f64| {
+            let mut k = K800::new(FS);
+            k.set(g, false, false, 256, 48000.0);
+            let (w, n) = (2.0 * PI * 220.0 / FS, FS as usize / 2);
+            let (mut c, mut s, mut e) = (0.0, 0.0, 0.0);
+            for i in 0..n {
+                let y = k.process(0.6 * (w * i as f64).sin());
+                if i >= n / 2 {
+                    c += y * (w * i as f64).cos();
+                    s += y * (w * i as f64).sin();
+                    e += y * y;
+                }
+            }
+            let m = (n / 2) as f64;
+            let fund = 2.0 * (c * c + s * s) / (m * m);
+            ((e / m - fund).max(0.0) / fund).sqrt()
+        };
+        let t: Vec<f64> = (1..=10).map(|i| thd(i as f64 / 10.0)).collect();
+        println!("distortion at PREAMP 1..10: {}", t.iter().map(|v| format!("{:.0}%", v * 100.0)).collect::<Vec<_>>().join(" "));
+        assert!(t[1] < 0.04 && (0.05..0.16).contains(&t[4]) && t[7] > 1.5 * t[4] && t[9] > 0.22);
+        assert!(t[2..].windows(2).all(|w| w[1] > 1.05 * w[0]), "a dead spot on the knob");
     }
 
     #[test]

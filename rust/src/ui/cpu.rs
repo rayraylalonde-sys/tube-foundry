@@ -374,7 +374,7 @@ impl Renderer {
             r.tex_sizes.push((img.width, img.height));
         }
         r.resize(phys, scale);
-        eprintln!("Jwala: renderer CPU ({} threads), {}x{} px drawn at {}x{}", threads(), r.phys.0, r.phys.1, r.size.0, r.size.1);
+        eprintln!("Tube Foundry: renderer CPU ({} threads), {}x{} px drawn at {}x{}", threads(), r.phys.0, r.phys.1, r.size.0, r.size.1);
         Ok(r)
     }
 
@@ -396,7 +396,7 @@ impl Renderer {
         if phys != self.phys {
             self.phys = phys;
             if let Err(e) = self.surface.resize(NonZeroU32::new(phys.0).unwrap(), NonZeroU32::new(phys.1).unwrap()) {
-                eprintln!("Jwala: CPU renderer resize failed: {e}");
+                eprintln!("Tube Foundry: CPU renderer resize failed: {e}");
             }
         }
         let scale = scale.max(0.25);
@@ -465,7 +465,7 @@ impl Renderer {
             Ok(b) => b,
             Err(e) => {
                 self.frame = frame;
-                eprintln!("Jwala: CPU renderer has no buffer: {e}");
+                eprintln!("Tube Foundry: CPU renderer has no buffer: {e}");
                 return false;
             }
         };
@@ -505,11 +505,11 @@ impl Renderer {
         let shown = buf.present();
         self.frame = frame;
         if let Err(e) = shown {
-            eprintln!("Jwala: CPU renderer couldn't present: {e}");
+            eprintln!("Tube Foundry: CPU renderer couldn't present: {e}");
             return false;
         }
         if !crate::UI_READY.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            eprintln!("Jwala: first frame presented ({} draws, CPU)", layer.inst.len());
+            eprintln!("Tube Foundry: first frame presented ({} draws, CPU)", layer.inst.len());
         }
         true
     }

@@ -5,7 +5,7 @@
 //! AAD300CE), played from a real magnetic-pickup DI.
 //!
 //! Knob meanings on this channel: GAIN = BODY (how much of the body's ringing tail
-//! is heard; low = drier, piezo-like), BASS/MIDDLE/TREBLE = EQ (centre = matched),
+//! is heard; low = drier, piezo-like), BASS/MIDDLE/TREBLE = EQ (centre = matched, TREBLE 6 dB under),
 //! PRESENCE = AIR (sparkle + top shelf), DEPTH = RESO (air-cavity/top-plate
 //! resonances), MASTER = LEVEL.
 
@@ -147,38 +147,23 @@ impl BodyFir {
 /// the bands always sum back to the input.
 const SPLIT_HZ: [f64; 3] = [400.0, 1500.0, 5000.0];
 
-// The DECAY, ATTACK and DYNAMIC switches, tuned on note-onset statistics of the Ibanez
-// recording (decay rate per band, envelope shape around each pick) with the same DI.
+// The DECAY switch.
 
 /// DECAY: the slowest each band may fade after a pick, dB/s (a real top soaks up the
-/// string's energy, trebles fastest).
-const DECAY_DB_S: [f64; 4] = [20.0, 17.0, 22.0, 34.0];
-/// ATTACK: per band, gain at the pick (dB), fading out over `ATTACK_MS`: the pickup's
-/// upper-mid pick spike tamed and the string zing raised.
-const ATTACK_DB: [f64; 4] = [0.0, 0.0, -2.0, 3.0];
-const ATTACK_MS: f64 = 20.0;
-/// DYNAMIC: treble-shelf dB per dB that a pick is harder/softer than the recent picks, the
-/// shelf's limit, and an offset that keeps the average tone where it was matched (harder
-/// picks are also louder, so they would otherwise brighten the overall sound).
-const DYN_DB_PER_DB: f64 = 0.5;
-const DYN_MAX_DB: f64 = 6.0;
-const DYN_OFFSET_DB: f64 = 1.0;
-
+/// string's energy, trebles fastest). Well over what a dreadnought's recording measures: at the measured rates the
+/// switch only touched notes held for a second or more, and couldn't be heard in ordinary playing.
+const DECAY_DB_S: [f64; 4] = [32.0, 30.0, 38.0, 56.0];
 fn coef(fs: f64, ms: f64) -> f64 {
     1.0 - (-1000.0 / (fs * ms)).exp()
 }
 
-/// The acoustic channel's three switches, applied to the pickup-corrected string signal
-/// before the body. DECAY caps each band's envelope so it can't fade slower than an
-/// acoustic's; a pick detector drives ATTACK (per-band gains that fade out after each
-/// pick) and DYNAMIC (a treble shelf set at each pick by how hard it was picked compared
-/// with the recent picks).
+/// The acoustic channel's DECAY, applied to the pickup-corrected string signal before the body: it caps each band's
+/// envelope so a note can't ring on the way an electric's does.
 struct Shaper {
-    fs: f64,
     split: [Biquad; 3],
     env: [f64; 4],
     slow: [f64; 4],
-    /// DECAY: the envelope a band may not exceed.
+    /// The envelope a band may not exceed.
     cap: [f64; 4],
     gain: [f64; 4],
     env_a: f64,
@@ -186,26 +171,9 @@ struct Shaper {
     slow_a: f64,
     gain_a: [f64; 4],
     decay_k: [f64; 4],
-    /// Pick detector: fast and slow broadband envelopes, and the hold-off between picks.
-    pick_fast: f64,
-    pick_slow: f64,
-    pick_fa: f64,
-    pick_fr: f64,
-    pick_sa: f64,
-    hold: usize,
-    /// ATTACK: 1 at a pick, decaying.
-    since: f64,
-    since_k: f64,
-    /// DYNAMIC: the pick's peak so far, samples until it is judged, the running average of
-    /// pick peaks (dB), and the shelf gain (target and smoothed).
-    vel_peak: f64,
-    vel_wait: usize,
-    vel_avg_db: f64,
-    shelf_db: f64,
-    shelf_s: f64,
-    shelf_a: f64,
-    shelf: Biquad,
-    tick: usize,
+    /// How far the switch has faded in, and its step.
+    mix: f64,
+    mix_a: f64,
 }
 
 impl Shaper {
@@ -214,10 +182,7 @@ impl Shaper {
         for (b, f) in split.iter_mut().zip(SPLIT_HZ) {
             b.low_pass(fs, f, 0.7071);
         }
-        let mut shelf = Biquad::default();
-        shelf.high_shelf(fs, 2500.0, 0.0);
         Shaper {
-            fs,
             split,
             env: [0.0; 4],
             slow: [0.0; 4],
@@ -228,106 +193,44 @@ impl Shaper {
             slow_a: coef(fs, 30.0),
             gain_a: [coef(fs, 8.0), coef(fs, 4.0), coef(fs, 2.0), coef(fs, 1.0)],
             decay_k: DECAY_DB_S.map(|r| db(-r / fs)),
-            pick_fast: 0.0,
-            pick_slow: 0.0,
-            pick_fa: coef(fs, 0.5),
-            pick_fr: coef(fs, 50.0),
-            pick_sa: coef(fs, 40.0),
-            hold: 0,
-            since: 0.0,
-            since_k: (-1000.0 / (fs * ATTACK_MS)).exp(),
-            vel_peak: 0.0,
-            vel_wait: 0,
-            vel_avg_db: f64::NAN,
-            shelf_db: 0.0,
-            shelf_s: 0.0,
-            shelf_a: coef(fs, 20.0),
-            shelf,
-            tick: 0,
+            mix: 0.0,
+            mix_a: coef(fs, 15.0),
         }
     }
 
     #[inline]
-    fn process(&mut self, x: f64, decay: bool, attack: bool, dynamic: bool) -> f64 {
-        // pick detector: the fast envelope jumping 5 dB over the slow one, above -50 dBFS so
-        // the noise floor between phrases doesn't count
-        let a = x.abs();
-        let k = if a > self.pick_fast { self.pick_fa } else { self.pick_fr };
-        self.pick_fast += k * (a - self.pick_fast);
-        self.pick_slow += self.pick_sa * (self.pick_fast - self.pick_slow);
-        let pick = self.hold == 0 && self.pick_fast > 0.003 && self.pick_fast > 1.8 * self.pick_slow;
-        if pick {
-            self.hold = (self.fs * 0.03) as usize;
-            self.since = 1.0;
-            self.vel_peak = 0.0;
-            self.vel_wait = (self.fs * 0.005) as usize;
-        } else {
-            self.hold = self.hold.saturating_sub(1);
+    fn process(&mut self, x: f64, decay: bool) -> f64 {
+        self.mix += self.mix_a * ((if decay { 1.0 } else { 0.0 }) - self.mix);
+        if !decay && self.mix < 1e-4 {
+            self.mix = 0.0;
+            return x;
         }
-        self.since *= self.since_k;
-        // DYNAMIC judges each pick 5 ms in, against the running average of recent picks
-        if self.vel_wait > 0 {
-            self.vel_peak = self.vel_peak.max(self.pick_fast);
-            self.vel_wait -= 1;
-            if self.vel_wait == 0 {
-                let peak_db = 20.0 * (self.vel_peak + 1e-7).log10();
-                if self.vel_avg_db.is_nan() {
-                    self.vel_avg_db = peak_db;
-                }
-                let rel = peak_db - self.vel_avg_db;
-                self.shelf_db = (DYN_DB_PER_DB * rel - DYN_OFFSET_DB).clamp(-DYN_MAX_DB, DYN_MAX_DB);
-                // catch up quickly with harder playing, forget it slowly
-                self.vel_avg_db += if rel > 0.0 { 0.5 } else { 0.15 } * rel;
-            }
+        let mut b = [0.0f64; 4];
+        let mut r = x;
+        for (bi, f) in b.iter_mut().zip(self.split.iter_mut()) {
+            *bi = f.process(r);
+            r -= *bi;
         }
-
-        let mut y = x;
-        if decay || attack {
-            let mut b = [0.0f64; 4];
-            let mut r = x;
-            for (bi, f) in b.iter_mut().zip(self.split.iter_mut()) {
-                *bi = f.process(r);
-                r -= *bi;
+        b[3] = r;
+        let mut y = 0.0;
+        for i in 0..4 {
+            let a = b[i].abs();
+            let k = if a > self.env[i] { self.env_a } else { self.env_r[i] };
+            self.env[i] += k * (a - self.env[i]);
+            self.slow[i] += self.slow_a * (self.env[i] - self.slow[i]);
+            let e = self.env[i] + 1e-9;
+            // the cap follows the band up whenever it jumps 3 dB over its recent level (new energy from a pick in this
+            // band; a pick elsewhere doesn't refresh it), then falls at the band's decay rate
+            if e > 1.4 * self.slow[i] {
+                self.cap[i] = self.cap[i].max(e);
+            } else {
+                self.cap[i] *= self.decay_k[i];
             }
-            b[3] = r;
-            y = 0.0;
-            for i in 0..4 {
-                let a = b[i].abs();
-                let k = if a > self.env[i] { self.env_a } else { self.env_r[i] };
-                self.env[i] += k * (a - self.env[i]);
-                self.slow[i] += self.slow_a * (self.env[i] - self.slow[i]);
-                let e = self.env[i] + 1e-9;
-                let mut g = 1.0;
-                if decay {
-                    // the cap follows the band up whenever it jumps 3 dB over its recent
-                    // level (new energy from a pick in this band; a pick elsewhere doesn't
-                    // refresh it), then falls at the band's acoustic decay rate
-                    if e > 1.4 * self.slow[i] {
-                        self.cap[i] = self.cap[i].max(e);
-                    } else {
-                        self.cap[i] *= self.decay_k[i];
-                    }
-                    if e > self.cap[i] {
-                        g = (self.cap[i] / e).max(0.01);
-                    }
-                }
-                if attack {
-                    g *= db(ATTACK_DB[i] * self.since);
-                }
-                self.gain[i] += self.gain_a[i] * (g - self.gain[i]);
-                y += self.gain[i] * b[i];
-            }
+            let g = if e > self.cap[i] { (self.cap[i] / e).max(0.01) } else { 1.0 };
+            self.gain[i] += self.gain_a[i] * (g - self.gain[i]);
+            y += self.gain[i] * b[i];
         }
-        if dynamic {
-            self.shelf_s += self.shelf_a * (self.shelf_db - self.shelf_s);
-            self.tick += 1;
-            if self.tick >= 32 {
-                self.tick = 0;
-                self.shelf.high_shelf(self.fs, 2500.0, self.shelf_s);
-            }
-            y = self.shelf.process(y);
-        }
-        y
+        x + self.mix * (y - x)
     }
 }
 
@@ -415,7 +318,7 @@ pub struct AcousticSim {
     spark_env: f64,
     spark_a: f64,
     res: [Biquad; 3],
-    eq: [Biquad; 4],
+    eq: [Biquad; 5],
     last: [f32; 4],
     last_bright: bool,
     s_body: f64,
@@ -459,7 +362,7 @@ impl AcousticSim {
             spark_env: 0.0,
             spark_a: 1.0 - (-1.0 / (fs * 0.01)).exp(),
             res,
-            eq: [Biquad::default(); 4],
+            eq: [Biquad::default(); 5],
             last: [-1.0; 4],
             last_bright: false,
             s_body: -1.0,
@@ -478,8 +381,11 @@ impl AcousticSim {
             self.last_bright = p.bright;
             self.eq[0].low_shelf(fs, 120.0, -9.0 + 18.0 * p.bass as f64);
             self.eq[1].peak(fs, 700.0, 0.8, -8.0 + 16.0 * p.middle as f64);
-            self.eq[2].high_shelf(fs, 4000.0, -10.0 + 20.0 * p.treble as f64);
-            self.eq[3].high_shelf(fs, 9000.0, -4.0 + 10.0 * p.presence as f64 + if p.bright { 4.0 } else { 0.0 });
+            // (centred 6 dB below the matched recording: from a real guitar the treble was too much past 3)
+            self.eq[2].high_shelf(fs, 4000.0, -16.0 + 20.0 * p.treble as f64);
+            self.eq[3].high_shelf(fs, 9000.0, -4.0 + 10.0 * p.presence as f64);
+            // BRIGHT lifts the strings' bite and jangle, where an acoustic's brightness is heard, not only the air on top
+            self.eq[4].high_shelf(fs, 2600.0, if p.bright { 5.0 } else { 0.0 });
         }
     }
 
@@ -517,9 +423,7 @@ impl AcousticSim {
             let d = e * e / (self.spark_env + 1e-5);
             let d0 = self.spark_out[0].process(d);
             x += self.s_air * self.spark_out[1].process(d0);
-            if p.decay || p.attack || p.dynamic {
-                x = self.shaper.process(x, p.decay, p.attack, p.dynamic);
-            }
+            x = self.shaper.process(x, p.decay);
 
             let (head, tail) = self.fir.process(x as f32);
             let mut y = head as f64 + self.s_body * tail as f64;

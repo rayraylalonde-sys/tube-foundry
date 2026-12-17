@@ -75,6 +75,8 @@ fn main() {
 
     jwala_plugin::STANDALONE.store(true, Ordering::Relaxed);
     nih_plug::wrapper::standalone::nih_export_standalone_with_args::<jwala_plugin::Jwala, _>(args);
+    // closed in the middle of a take: keep it
+    jwala_plugin::standalone::recorder::finish_all();
 }
 
 /// `--audio-test asio "<driver>" [input]` / `--audio-test wasapi|coreaudio|alsa|jack [input]` /

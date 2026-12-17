@@ -1,8 +1,8 @@
 [package]
 name = "jwala"
-version = "0.8.0"
+version = "1.1.0"
 edition = "2021"
-description = "Jwala amp & effects rig"
+description = "Tube Foundry: guitar amp, effects and four-track recorder, based on Jwala by gvrocksnow"
 license = "GPL-3.0-or-later"
 
 [lib]
@@ -28,6 +28,11 @@ cpal = "0.15"
 atomic_float = "0.1"
 keyboard-types = { version = "0.6", default-features = false }
 hound = "3.5"
+# the recorder: reading WAV, MP3 and FLAC files, and the date in a take's name
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "wav", "pcm", "flac"] }
+# LAME, built in: a mix as MP3
+mp3lame-encoder = "0.3"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # standalone self-update (standalone/update.rs). HTTPS through the OS's own TLS (SChannel on
@@ -59,6 +64,8 @@ native-tls = { version = "0.2", features = ["vendored"] }
 # libjack at run time, so the binary still starts on systems without JACK
 [target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
 cpal = { version = "0.15", features = ["jack"] }
+# the standalone talks to JACK itself, through one client for input and output (the version cpal uses)
+jack = "0.11"
 
 [build-dependencies]
 winresource = "0.1"

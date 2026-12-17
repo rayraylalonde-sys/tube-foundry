@@ -24,7 +24,7 @@ impl Renderer {
         if mode == "none" {
             return Err(gpu_err);
         }
-        eprintln!("Jwala: no GPU renderer ({gpu_err}); drawing on the CPU");
+        eprintln!("Tube Foundry: no GPU renderer ({gpu_err}); drawing on the CPU");
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cpu::Renderer::new(target, phys, scale))) {
             Ok(Ok(r)) => Ok(Renderer::Cpu(r)),
             Ok(Err(e)) => Err(format!("{gpu_err}; CPU renderer: {e}")),

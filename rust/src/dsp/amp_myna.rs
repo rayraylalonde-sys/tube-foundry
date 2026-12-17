@@ -8,7 +8,8 @@
 //!   up), then one gain stage with a partly bypassed cathode, so it stays clean low down and breaks up near the top.
 //!   CRUNCH switches in one more stage behind it: a 10k unbypassed cathode puts it on the cold side, so it clips one
 //!   side early, and the channel becomes a crunch rhythm sound with the edge of the overdrive channel's grit.
-//! - OVERDRIVE: LEAD II's GAIN pot and the four stages behind it (`HiGain::rest`), unchanged.
+//! - OVERDRIVE: LEAD II's GAIN pot and the four stages behind it (`HiGain::rest`), with its knob's useful travel spread out
+//!   and less drive into the fourth stage.
 //! - Both channels share one tone stack (`ToneStack::SLO`: the deeper mid scoop), after which each channel's VOLUME is
 //!   its own master. Then the MASTER (a master for both channels, before the phase inverter) and LEAD II's power amp:
 //!   two pairs of 6L6-style beam tetrodes biased cold with heavy feedback, PRESENCE and DEPTH in its loop (in `amp.rs`).
@@ -24,7 +25,7 @@ const C_BRIGHT: f64 = 470e-12;
 /// The NORMAL channel's level, clean and with CRUNCH, against the OVERDRIVE channel's: at noon they sit within about
 /// 3 dB of each other, as the clipping stages hold their outputs to similar levels.
 const CLEAN_TRIM: f64 = 1.0;
-const CRUNCH_TRIM: f64 = 1.0;
+const CRUNCH_TRIM: f64 = 1.25;
 
 /// The knobs and switches the preamp needs, knobs 0..1.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -45,6 +46,7 @@ pub struct Myna {
     bright: Biquad,
     normal: Stage,
     crunch: Stage,
+    crunch_edge: Biquad,
     dc: OnePole,
     /// Smoothed NORMAL GAIN, -1 until first set.
     gain: f64,
@@ -58,11 +60,14 @@ impl Myna {
         // behind the NORMAL GAIN pot (`set` replaces rs and rg): a 1.5k cathode with a small bypass cap, so its full
         // gain only comes in above the low mids
         let normal = st(Circuit { vb: 350.0, rp: 100e3, rk: 1.5e3, ck: 1e-6, ro: 49e3, cc: 22e-9, rs: 0.0, rg: GAIN_POT, rgs: 0.0, cm: 120e-12, plate_lp: 0.0 });
-        // CRUNCH: a cold stage behind a 470k / 1M divider, its 10k cathode unbypassed, a plate cap taking the fizz off
-        let crunch = st(Circuit { vb: 350.0, rp: 100e3, rk: 10e3, ck: 0.0, ro: 40e3, cc: 22e-9, rs: 470e3, rg: 1e6, rgs: 0.0, cm: 40e-12, plate_lp: 5500.0 });
+        // CRUNCH: a cold stage behind a 560k / 100k divider, its 10k cathode unbypassed. On a recording of the real amp its
+        // crunch is fuller below 130 Hz and brighter above 4 kHz than its clean channel, hence no plate cap, and the edge
+        let crunch = st(Circuit { vb: 350.0, rp: 100e3, rk: 10e3, ck: 0.0, ro: 40e3, cc: 22e-9, rs: 560e3, rg: 100e3, rgs: 0.0, cm: 20e-12, plate_lp: 0.0 });
         let mut dc = OnePole::default();
         dc.set_low_pass(fs, 10.0);
-        Myna { fs, hg: HiGain::new(fs), bright: Biquad::default(), normal, crunch, dc, gain: -1.0, last_bright: None }
+        let mut crunch_edge = Biquad::default();
+        crunch_edge.high_shelf(fs, 4200.0, 4.0);
+        Myna { fs, hg: HiGain::new(fs), bright: Biquad::default(), normal, crunch, crunch_edge, dc, gain: -1.0, last_bright: None }
     }
 
     /// Back to the no-signal operating point (called when the head is selected).
@@ -71,6 +76,7 @@ impl Myna {
         self.bright.reset();
         self.normal.reset();
         self.crunch.reset();
+        self.crunch_edge.reset();
         self.dc.reset();
         self.gain = -1.0;
         self.last_bright = None;
@@ -98,7 +104,8 @@ impl Myna {
         if (self.gain - prev).abs() > 1e-7 || self.last_bright != Some(k.bright) {
             self.last_bright = Some(k.bright);
             // audio-taper pot: the wiper's share of the track
-            self.set_gain_pot(self.gain.clamp(0.0, 1.0).powf(2.2).max(0.0005), k.bright);
+            // (the last sixth of the original's travel only adds blocking splatter, so the knob stops short of it)
+            self.set_gain_pot((0.85 * self.gain.clamp(0.0, 1.0)).powf(2.2).max(0.0005), k.bright);
         }
     }
 
@@ -112,7 +119,7 @@ impl Myna {
         }
         let mut v = self.normal.process(self.bright.process(v));
         let trim = if crunch {
-            v = self.crunch.process(v);
+            v = self.crunch_edge.process(self.crunch.process(v));
             CRUNCH_TRIM
         } else {
             CLEAN_TRIM

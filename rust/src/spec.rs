@@ -67,13 +67,29 @@ pub fn reverb_decay_s(v: f32) -> f64 {
 // ------------------------------------------------------------------ global / amp / cab
 
 pub const GLOBALS: [ParamSpec; 3] = [
-    p("INPUT", 0.5, |v| {
-        let db = -12.0 + 24.0 * v;
-        format!("{}{:.1} dB", if db >= 0.0 { "+" } else { "" }, db)
-    }),
+    p("INPUT", 0.5, |v| if v < 0.001 { "OFF".into() } else { ten(v) }),
     p("GATE", 0.25, |v| if v < 0.01 { "OFF".into() } else { format!("{:.0} dB", -80.0 + 50.0 * v) }),
     p("OUTPUT", 0.6, |v| format!("{:.1} dB", -40.0 + 46.0 * v)),
 ];
+
+/// How strong the guitar is when it gets to the amp, which decides how hard it drives it. Not on the panel: it stays where it
+/// was set, and INPUT turns the sound up and down around it without changing the amp's crunch (`loudness`).
+pub const GUITAR: ParamSpec = p("GUITAR", 0.5, |v| format!("{:+.1} dB", guitar_db(v)));
+
+pub fn guitar_db(guitar: f32) -> f32 {
+    -12.0 + 24.0 * guitar
+}
+
+/// What INPUT does to the sound coming out: nothing where it equals `guitar`, up to 6 dB more above it, and down to silence
+/// below it.
+pub fn loudness(input: f32, guitar: f32) -> f64 {
+    if input >= guitar {
+        let up = (input - guitar) / (1.0 - guitar).max(1e-3);
+        return 10f64.powf(6.0 * up as f64 / 20.0);
+    }
+    let t = (input / guitar).clamp(0.0, 1.0) as f64;
+    10f64.powf(-40.0 * (1.0 - t) / 20.0) * (t * 20.0).min(1.0)
+}
 
 pub const AMP_KNOBS: [ParamSpec; 7] = [
     p("GAIN", 0.6, ten),
@@ -85,14 +101,9 @@ pub const AMP_KNOBS: [ParamSpec; 7] = [
     p("MASTER", 0.5, ten),
 ];
 
-/// Faceplate labels for the amp knobs (the head is narrow at small window sizes).
-pub const AMP_KNOB_NAMES_SHORT: [&str; 7] = ["GAIN", "BASS", "MID", "TREBLE", "PRESENCE", "DEPTH", "MASTER"];
 /// The same knobs on the ACOUSTIC channel (see `dsp::acoustic`).
 pub const ACOUSTIC_KNOB_NAMES: [&str; 7] = ["BODY", "BASS", "MID", "TREBLE", "AIR", "RESO", "LEVEL"];
-/// The acoustic channel's switches (see `dsp::acoustic`), as printed under their LEDs.
-pub const ACOUSTIC_SWITCHES: [&str; 3] = ["DECAY", "ATTACK", "DYNAMIC"];
-
-pub const CHANNELS: [&str; 14] = ["CLEAN", "CRUNCH", "LEAD", "ACOUSTIC", "LEAD II (OLD)", "K-800 HIGH", "K-800 LOW", "ORIOLE-100 CLEAN", "ORIOLE-100 DIRTY", "MYNA NORMAL", "MYNA OVERDRIVE", "NIGHTJAR CLEAN", "NIGHTJAR CRUNCH", "NIGHTJAR LEAD"];
+pub const CHANNELS: [&str; 14] = ["-", "-", "-", "ACOUSTIC", "-", "BLACKIRON HIGH", "BLACKIRON LOW", "-", "-", "MOLTEN NORMAL", "MOLTEN OVERDRIVE", "-", "-", "-"];
 /// The highest channel number.
 pub const LAST_CHANNEL: i32 = CHANNELS.len() as i32 - 1;
 /// Index of the ACOUSTIC channel.
@@ -120,6 +131,26 @@ pub fn retire_lead_ii(st: &mut std::collections::HashMap<String, f32>) {
     st.insert("myna.OD BRIGHT".into(), bright);
     st.insert("amp.CHANNEL".into(), MYNA_OVERDRIVE as f32);
 }
+
+/// The channel that stands in for `channel`. Only the WREN's, the K-800's and the MYNA's are played; the numbers of the
+/// heads this build doesn't have (the Onyx, the ORIOLE-100 and the NIGHTJAR) go to the nearest MYNA channel, so a preset
+/// saved on one of them still opens.
+pub fn live_channel(channel: i32) -> i32 {
+    match channel {
+        ACOUSTIC | K800_HIGH | K800_LOW | MYNA_NORMAL | MYNA_OVERDRIVE => channel,
+        0 | 1 | 7 | 11 | 12 => MYNA_NORMAL,
+        _ => MYNA_OVERDRIVE,
+    }
+}
+
+/// Brings a saved state up to date: LEAD II's knobs to the MYNA's, and removed channels to the one standing in.
+pub fn update_state(st: &mut std::collections::HashMap<String, f32>) {
+    retire_lead_ii(st);
+    if let Some(c) = st.get_mut("amp.CHANNEL") {
+        *c = live_channel(c.round() as i32) as f32;
+    }
+}
+
 /// The KESTREL K-800 head (see `dsp::amp_k800`), a second amp on the amp page. Its HIGH and LOW
 /// input jacks are its channels; they come after the Onyx head's so saved presets keep theirs.
 pub const K800_HIGH: i32 = 5;
@@ -128,15 +159,6 @@ pub const K800_LOW: i32 = 6;
 /// Whether `channel` is one of the KESTREL K-800's.
 pub fn is_k800(channel: i32) -> bool {
     (K800_HIGH..=K800_LOW).contains(&channel)
-}
-
-/// The ORIOLE head (see `dsp::amp_oriole`): its CLEAN and DIRTY channels, after the K-800's.
-pub const ORIOLE_CLEAN: i32 = 7;
-pub const ORIOLE_DIRTY: i32 = 8;
-
-/// Whether `channel` is one of the ORIOLE's.
-pub fn is_oriole(channel: i32) -> bool {
-    (ORIOLE_CLEAN..=ORIOLE_DIRTY).contains(&channel)
 }
 
 /// The MYNA head (see `dsp::amp_myna`): its NORMAL and OVERDRIVE channels, after the ORIOLE's.
@@ -148,76 +170,24 @@ pub fn is_myna(channel: i32) -> bool {
     (MYNA_NORMAL..=MYNA_OVERDRIVE).contains(&channel)
 }
 
-/// The NIGHTJAR head (see `dsp::amp_nightjar`): its three channels, after the MYNA's.
-pub const NIGHTJAR_CLEAN: i32 = 11;
-pub const NIGHTJAR_CRUNCH: i32 = 12;
-pub const NIGHTJAR_LEAD: i32 = 13;
-
-/// Whether `channel` is one of the NIGHTJAR's.
-pub fn is_nightjar(channel: i32) -> bool {
-    (NIGHTJAR_CLEAN..=NIGHTJAR_LEAD).contains(&channel)
-}
-
-/// The amp page's heads (ids; the HEAD dropdown lists them in `HEAD_ORDER`).
-pub const HEAD_ONYX: usize = 0;
+/// The amp page's heads, in the order the HEAD dropdown lists them.
+pub const HEAD_MYNA: usize = 0;
 pub const HEAD_K800: usize = 1;
-/// The WREN acoustic head: the ACOUSTIC channel, split out of the Onyx head into a head of its own.
+/// The WREN acoustic head: the ACOUSTIC channel.
 pub const HEAD_WREN: usize = 2;
-pub const HEAD_ORIOLE: usize = 3;
-pub const HEAD_MYNA: usize = 4;
-pub const HEAD_NIGHTJAR: usize = 5;
-/// The order the HEAD dropdown lists the heads in.
-pub const HEAD_ORDER: [usize; 6] = [HEAD_MYNA, HEAD_NIGHTJAR, HEAD_ONYX, HEAD_K800, HEAD_WREN, HEAD_ORIOLE];
 
 /// The head that plays `channel`.
 pub fn head_of(channel: i32) -> usize {
-    if is_k800(channel) {
-        HEAD_K800
-    } else if is_oriole(channel) {
-        HEAD_ORIOLE
-    } else if is_myna(channel) {
-        HEAD_MYNA
-    } else if is_nightjar(channel) {
-        HEAD_NIGHTJAR
-    } else if channel == ACOUSTIC {
-        HEAD_WREN
-    } else {
-        HEAD_ONYX
+    match live_channel(channel) {
+        ACOUSTIC => HEAD_WREN,
+        c if is_k800(c) => HEAD_K800,
+        _ => HEAD_MYNA,
     }
 }
 
 /// The K-800's faceplate knobs, left to right, as `AMP_KNOBS` indices with their labels. It has no
 /// DEPTH; its PREAMP is the GAIN knob.
 pub const K800_KNOBS: [(usize, &str); 6] = [(4, "PRESENCE"), (1, "BASS"), (2, "MIDDLE"), (3, "TREBLE"), (6, "MASTER"), (0, "PREAMP")];
-
-/// The ORIOLE's own knobs (preset keys "oriole.<NAME>"): each channel has its own set, and
-/// ATTENUATOR and REVERB act on both. They are separate from `AMP_KNOBS`, which the other heads
-/// share, because the real head keeps both channels' settings at once.
-pub const ORIOLE_KNOBS: [ParamSpec; 10] = [
-    p("CLEAN VOLUME", 0.5, ten),
-    p("CLEAN TREBLE", 0.6, ten),
-    p("CLEAN BASS", 0.5, ten),
-    p("GAIN", 0.5, ten),
-    p("BASS", 0.5, ten),
-    p("MIDDLE", 0.6, ten),
-    p("TREBLE", 0.55, ten),
-    p("VOLUME", 0.5, ten),
-    p("ATTENUATOR", 0.75, ten),
-    p("REVERB", 0.25, ten),
-];
-/// `ORIOLE_KNOBS` indices.
-pub mod oriole {
-    pub const CLEAN_VOLUME: usize = 0;
-    pub const CLEAN_TREBLE: usize = 1;
-    pub const CLEAN_BASS: usize = 2;
-    pub const GAIN: usize = 3;
-    pub const BASS: usize = 4;
-    pub const MIDDLE: usize = 5;
-    pub const TREBLE: usize = 6;
-    pub const VOLUME: usize = 7;
-    pub const ATTENUATOR: usize = 8;
-    pub const REVERB: usize = 9;
-}
 
 /// The MYNA's own knobs (preset keys "myna.<NAME>"): each channel's GAIN and VOLUME, the shared tone stack, the power
 /// amp's PRESENCE and DEPTH, and a MASTER for both channels. Separate from `AMP_KNOBS` for the same reason as the
@@ -249,52 +219,64 @@ pub mod myna {
     pub const MASTER: usize = 9;
 }
 
-/// The NIGHTJAR's own knobs (preset keys "nightjar.<NAME>"): like the 5150III 100W it is modelled on, each of its three
-/// channels has its own GAIN, LOW, MID, HIGH, VOLUME and PRESENCE, and nothing is shared (no master, no resonance). Six
-/// per channel, channel 1 first (`nightjar::idx`). Its STANDBY is "amp.STANDBY".
-pub const NIGHTJAR_KNOBS: [ParamSpec; 18] = [
-    p("CH1 GAIN", 0.4, ten),
-    p("CH1 LOW", 0.5, ten),
-    p("CH1 MID", 0.5, ten),
-    p("CH1 HIGH", 0.6, ten),
-    p("CH1 VOLUME", 0.5, ten),
-    p("CH1 PRESENCE", 0.5, ten),
-    p("CH2 GAIN", 0.55, ten),
-    p("CH2 LOW", 0.55, ten),
-    p("CH2 MID", 0.5, ten),
-    p("CH2 HIGH", 0.55, ten),
-    p("CH2 VOLUME", 0.5, ten),
-    p("CH2 PRESENCE", 0.5, ten),
-    p("CH3 GAIN", 0.6, ten),
-    p("CH3 LOW", 0.5, ten),
-    p("CH3 MID", 0.5, ten),
-    p("CH3 HIGH", 0.55, ten),
-    p("CH3 VOLUME", 0.5, ten),
-    p("CH3 PRESENCE", 0.5, ten),
-];
-/// `NIGHTJAR_KNOBS` layout: knob `k` of channel `ch` (0..3) is `idx(ch, k)`.
-pub mod nightjar {
-    pub const GAIN: usize = 0;
-    pub const LOW: usize = 1;
-    pub const MID: usize = 2;
-    pub const HIGH: usize = 3;
-    pub const VOLUME: usize = 4;
-    pub const PRESENCE: usize = 5;
-    /// Knobs per channel.
-    pub const PER: usize = 6;
-    pub const fn idx(ch: usize, k: usize) -> usize {
-        ch * PER + k
-    }
+/// Indices into `CAB_KNOBS`.
+pub mod cab {
+    pub const POS: usize = 0;
+    pub const DISTANCE: usize = 1;
+    pub const LOW_CUT: usize = 2;
+    pub const HIGH_CUT: usize = 3;
+    pub const ANGLE: usize = 4;
+    pub const POS2: usize = 5;
+    pub const DISTANCE2: usize = 6;
+    pub const ANGLE2: usize = 7;
+    pub const BLEND: usize = 8;
+    pub const COUNT: usize = 9;
 }
 
-pub const CAB_KNOBS: [ParamSpec; 4] = [
-    p("MIC POS", 0.3, |v| (if v < 0.15 { "CAP" } else if v < 0.6 { "CAP EDGE" } else { "CONE" }).into()),
-    p("DISTANCE", 0.15, |v| format!("{:.0} cm", 1.0 + v * 30.0)),
+/// A mic's distance from the grille: 1 to 64 cm, finest close up.
+pub fn mic_cm(v: f32) -> f32 {
+    1.0 + 30.0 * v + 33.0 * v.powi(4)
+}
+
+/// A mic's angle off the speaker's axis.
+pub fn mic_deg(v: f32) -> f32 {
+    60.0 * v
+}
+
+fn fmt_pos(v: f32) -> String {
+    (if v < 0.12 { "DUST CAP" } else if v < 0.42 { "CAP SEAM" } else if v < 0.75 { "CONE" } else { "CONE EDGE" }).into()
+}
+
+fn fmt_angle(v: f32) -> String {
+    if v < 0.01 { "ON AXIS".into() } else { format!("{:.0}°", mic_deg(v)) }
+}
+
+/// The mic types: what the buttons say, and the mic each is modelled on.
+pub const MICS: [(&str, &str); 5] = [
+    ("57", "SM57: bite and attack"),
+    ("421", "MD 421: fuller, more mids"),
+    ("609", "e609: flat on the grille, rounder"),
+    ("121", "R-121 ribbon: weight, smooth top"),
+    ("414", "C414 condenser: flat, open"),
+];
+/// MIC 1 (on the left) is a ribbon by default. MIC 2 (on the right) is 0 for off, else the type + 1: a 57.
+pub const MIC1_DEFAULT: i32 = 3;
+pub const MIC2_DEFAULT: i32 = 1;
+
+pub const CAB_KNOBS: [ParamSpec; cab::COUNT] = [
+    p("MIC POS", 0.5, fmt_pos),
+    p("DISTANCE", 0.15, |v| format!("{:.0} cm", mic_cm(v))),
     p("LOW CUT", 0.15, |v| fmt_hz(20.0 * 15f64.powf(v as f64))),
     p("HIGH CUT", 0.8, |v| if v > 0.98 { "OFF".into() } else { fmt_hz(3000.0 * (20000.0f64 / 3000.0).powf(v as f64)) }),
+    p("ANGLE", 0.0, fmt_angle),
+    p("MIC 2 POS", 0.3, fmt_pos),
+    p("MIC 2 DISTANCE", 0.15, |v| format!("{:.0} cm", mic_cm(v))),
+    p("MIC 2 ANGLE", 0.0, fmt_angle),
+    p("BLEND", 0.7, |v| format!("{:.0} / {:.0}", 100.0 * (1.0 - v), 100.0 * v)),
 ];
 
-pub const CAB_MODELS: [&str; 4] = ["4x12 V30", "2x12 ALNICO", "1x12 OPEN", "USER IR"];
+/// In the order they were added: saved settings hold the index.
+pub const CAB_MODELS: [&str; 5] = ["4x12 V30", "2x12 ALNICO", "1x12 OPEN", "USER IR", "4x12 CLOSED"];
 
 // ------------------------------------------------------------------ graphic EQ (after the cab)
 
@@ -329,22 +311,51 @@ pub const EQ_KNOBS: [ParamSpec; EQ_BANDS + 1] = [
 
 // ------------------------------------------------------------------ effects
 
+/// RANGE on the octave pedal: 0 = one octave, 1 = one and two together, 2 = two octaves.
+pub fn octave_range(v: f32) -> usize {
+    if v < 1.0 / 3.0 { 0 } else if v < 2.0 / 3.0 { 1 } else { 2 }
+}
+
+/// MODE on the wah: the knob works the treadle, the playing does, or an oscillator does.
+pub const WAH_PEDAL: usize = 0;
+pub const WAH_TOUCH: usize = 1;
+pub const WAH_AUTO: usize = 2;
+pub fn wah_mode(v: f32) -> usize {
+    if v < 1.0 / 3.0 { WAH_PEDAL } else if v < 2.0 / 3.0 { WAH_TOUCH } else { WAH_AUTO }
+}
+/// RATE on the wah: sweeps per second in AUTO.
+pub const WAH_RATE: (f64, f64) = (0.25, 8.0);
+pub fn wah_rate_hz(v: f32) -> f64 {
+    log(v as f64, WAH_RATE.0, WAH_RATE.1)
+}
+
+/// In signal order: each pedal plays into the one on its right.
 pub const PRE: [EffectSpec; 4] = [
     EffectSpec {
         id: "comp", name: "SQUEEZE", caption: "COMPRESSOR", wide: false, has_tap: false, slot: Slot::Mono,
         params: &[p("SUSTAIN", 0.5, ten), p("ATTACK", 0.35, ten), p("LEVEL", 0.5, ten), p("BLEND", 1.0, pct)],
     },
     EffectSpec {
+        id: "octave", name: "OCTAVE TWIN", caption: "OCTAVE", wide: false, has_tap: false, slot: Slot::Mono,
+        params: &[
+            p("DOWN", 0.6, ten),
+            p("UP", 0.0, ten),
+            p("RANGE", 0.0, |v| ["1 OCTAVE", "1 + 2 OCTAVES", "2 OCTAVES"][octave_range(v)].into()),
+            p("DRY", 0.75, |v| if v < 0.01 { "OFF (100% wet)".into() } else { ten(v) }),
+        ],
+    },
+    EffectSpec {
+        id: "wah", name: "AUTO WAH", caption: "WAH", wide: false, has_tap: true, slot: Slot::Mono,
+        params: &[
+            p("PEDAL", 0.5, ten),
+            p("MODE", 1.0, |v| ["PEDAL", "TOUCH", "AUTO"][wah_mode(v)].into()),
+            p("RATE", 0.5, |v| format!("{:.2} Hz · {:.0} BPM", wah_rate_hz(v), 60.0 * wah_rate_hz(v))),
+            p("SENS", 0.7, ten),
+        ],
+    },
+    EffectSpec {
         id: "od", name: "GREEN DRIVE", caption: "OVERDRIVE", wide: false, has_tap: false, slot: Slot::Oversampled,
         params: &[p("DRIVE", 0.35, ten), p("TONE", 0.5, ten), p("LEVEL", 0.6, ten)],
-    },
-    EffectSpec {
-        id: "dist", name: "RODENT", caption: "DISTORTION", wide: false, has_tap: false, slot: Slot::Oversampled,
-        params: &[p("DIST", 0.5, ten), p("FILTER", 0.45, ten), p("VOLUME", 0.5, ten)],
-    },
-    EffectSpec {
-        id: "fuzz", name: "MUFFLER", caption: "FUZZ", wide: false, has_tap: false, slot: Slot::Oversampled,
-        params: &[p("SUSTAIN", 0.6, ten), p("TONE", 0.5, ten), p("VOLUME", 0.5, ten)],
     },
 ];
 

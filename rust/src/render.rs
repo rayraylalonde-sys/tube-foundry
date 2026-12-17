@@ -35,7 +35,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         None => None,
     };
-    let cab = crate::dsp::convolver::build_cab(fs as f64, st.cab.model as usize, user.as_ref().map(|(d, r)| (&d[..], *r)));
+    let cab = crate::dsp::convolver::build_cab(fs as f64, &st.cab.setup, user.as_ref().map(|(d, r)| (&d[..], *r)));
     rig.swap_cab(cab);
     let out_spec = hound::WavSpec { channels: 2, sample_rate: fs, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
     let mut w = hound::WavWriter::create(outp, out_spec).map_err(|e| e.to_string())?;

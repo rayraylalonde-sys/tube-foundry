@@ -1,5 +1,5 @@
 //! Factory presets and user presets. User presets are JSON key→value maps in
-//! `%AppData%\Jwala\presets\`, the same files the C# version wrote.
+//! `app_dir()/presets`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -7,32 +7,26 @@ use std::path::PathBuf;
 pub type State = HashMap<String, f32>;
 
 /// Factory presets: partial states; unspecified values use defaults, effects off.
-pub const FACTORY: [(&str, &str); 26] = [
-    ("Init", "amp.CHANNEL=0 amp.DEPTH=0.502 amp.GAIN=0.5 amp.MIDDLE=0.495 amp.TREBLE=0.5"),
-    ("Glass Clean", "amp.BASS=0.55 amp.BRIGHT=1 amp.CHANNEL=0 amp.GAIN=0.45 amp.MIDDLE=0.45 amp.TREBLE=0.65 cab.MODEL=1 chorus.MIX=0.35 chorus.ON=1 comp.ON=1 comp.SUSTAIN=0.45 delay.MIX=0.22 delay.ON=1 delay.TIME=0.62 reverb.ON=1 reverb.SHIMMER=0.595"),
-    ("Ambient Shimmer", "amp.BASS=0.762 amp.CHANNEL=0 amp.DEPTH=0.375 amp.GAIN=0.23 amp.MASTER=0.805 amp.MIDDLE=0.25 amp.PRESENCE=0.243 amp.TREBLE=0.713 cab.MIC POS=0.731 cab.MODEL=1 comp.ON=1 delay.FEEDBACK=0.55 delay.MIX=0.35 delay.MOD=0.45 delay.SPREAD=1 delay.TIME=0.754 reverb.DECAY=0.51 reverb.MIX=0.55 reverb.ON=1 reverb.PREDELAY=0.3 reverb.SHIMMER=0.563 reverb.SIZE=0.9"),
-    ("Classic Crunch", "amp.GAIN=0.55 amp.MIDDLE=0.7 amp.PRESENCE=0.55 doubler.AMOUNT=0.4 doubler.ON=1 reverb.DECAY=0.3 reverb.MIX=0.18 reverb.ON=1"),
-    ("Blues Lead", "amp.MIDDLE=0.7 cab.MODEL=2 delay.FEEDBACK=0.25 delay.MIX=0.18 delay.ON=1 delay.TIME=0.5 od.DRIVE=0.5 od.LEVEL=0.55 od.ON=1 reverb.MIX=0.22 reverb.ON=1"),
-    ("K-800 Crunch", "amp.BASS=0.5 amp.CHANNEL=5 amp.GAIN=0.55 amp.MASTER=0.55 amp.MIDDLE=0.65 amp.PRESENCE=0.45 amp.TREBLE=0.55 reverb.DECAY=0.3 reverb.MIX=0.15 reverb.ON=1"),
-    ("K-800 Boosted Lead", "amp.BASS=0.45 amp.CHANNEL=5 amp.GAIN=0.85 amp.MASTER=0.55 amp.MIDDLE=0.7 amp.PRESENCE=0.4 amp.TREBLE=0.5 delay.FEEDBACK=0.35 delay.MIX=0.2 delay.ON=1 od.DRIVE=0 od.LEVEL=0.85 od.ON=1 od.TONE=0.55 reverb.MIX=0.2 reverb.ON=1"),
-    ("Oriole-100 Clean", "amp.CHANNEL=7 oriole.CLEAN VOLUME=0.55 oriole.CLEAN TREBLE=0.6 oriole.CLEAN BASS=0.55 oriole.ATTENUATOR=0.8 oriole.REVERB=0.35"),
-    ("Oriole-100 Crunch", "amp.CHANNEL=8 oriole.GAIN=0.42 oriole.BASS=0.5 oriole.MIDDLE=0.65 oriole.TREBLE=0.55 oriole.VOLUME=0.55 oriole.ATTENUATOR=0.8 oriole.REVERB=0.2"),
-    ("Oriole-100 Doom", "amp.CHANNEL=8 oriole.GAIN=0.9 oriole.BASS=0.7 oriole.MIDDLE=0.7 oriole.TREBLE=0.45 oriole.VOLUME=0.6 oriole.ATTENUATOR=0.85 oriole.REVERB=0.15 oriole.HALF=1 cab.MODEL=0"),
-    ("Myna Clean", "amp.CHANNEL=9 myna.NORMAL GAIN=0.3 myna.NORMAL VOLUME=0.6 myna.BRIGHT=1 myna.BASS=0.5 myna.MIDDLE=0.5 myna.TREBLE=0.6 myna.PRESENCE=0.45 myna.MASTER=0.75 chorus.MIX=0.3 chorus.ON=1 reverb.MIX=0.25 reverb.ON=1"),
-    ("Myna Crunch", "amp.CHANNEL=9 myna.NORMAL GAIN=0.55 myna.NORMAL VOLUME=0.5 myna.CRUNCH=1 myna.BASS=0.55 myna.MIDDLE=0.6 myna.TREBLE=0.55 myna.PRESENCE=0.5 myna.MASTER=0.75 reverb.DECAY=0.3 reverb.MIX=0.15 reverb.ON=1"),
-    ("Myna Rhythm", "amp.CHANNEL=10 cab.MIC POS=0.25 doubler.ON=1 myna.BASS=0.55 myna.DEPTH=0.6 myna.MASTER=0.75 myna.MIDDLE=0.45 myna.OVERDRIVE GAIN=0.5 myna.OVERDRIVE VOLUME=0.5 myna.PRESENCE=0.55 myna.TREBLE=0.6 od.DRIVE=0 od.LEVEL=0.85 od.ON=1 od.TONE=0.6"),
-    ("Myna Lead", "amp.CHANNEL=10 myna.OVERDRIVE GAIN=0.7 myna.OVERDRIVE VOLUME=0.5 myna.BASS=0.5 myna.MIDDLE=0.65 myna.TREBLE=0.55 myna.PRESENCE=0.5 myna.DEPTH=0.5 myna.MASTER=0.75 delay.FEEDBACK=0.35 delay.MIX=0.2 delay.ON=1 reverb.MIX=0.2 reverb.ON=1"),
-    ("Myna Solo", "amp.CHANNEL=10 delay.DUCK=0.6 delay.FEEDBACK=0.42 delay.ON=1 delay.SPREAD=0.8 delay.TIME=0.66 myna.BASS=0.5 myna.DEPTH=0.4 myna.MASTER=0.75 myna.MIDDLE=0.65 myna.OVERDRIVE GAIN=0.65 myna.OVERDRIVE VOLUME=0.5 myna.PRESENCE=0.5 myna.TREBLE=0.6 od.DRIVE=0.2 od.LEVEL=0.75 od.ON=1 reverb.DECAY=0.55 reverb.MIX=0.28 reverb.ON=1"),
-    ("Nightjar Clean", "amp.CHANNEL=11 nightjar.CH1 GAIN=0.3 nightjar.CH1 LOW=0.5 nightjar.CH1 MID=0.5 nightjar.CH1 HIGH=0.6 nightjar.CH1 VOLUME=0.55 nightjar.CH1 PRESENCE=0.45 chorus.MIX=0.3 chorus.ON=1 reverb.MIX=0.25 reverb.ON=1"),
-    ("Nightjar Crunch", "amp.CHANNEL=12 nightjar.CH2 GAIN=0.45 nightjar.CH2 LOW=0.55 nightjar.CH2 MID=0.6 nightjar.CH2 HIGH=0.55 nightjar.CH2 VOLUME=0.5 nightjar.CH2 PRESENCE=0.5 reverb.DECAY=0.3 reverb.MIX=0.15 reverb.ON=1"),
-    ("Nightjar Rhythm", "amp.CHANNEL=13 nightjar.CH3 GAIN=0.5 nightjar.CH3 LOW=0.55 nightjar.CH3 MID=0.4 nightjar.CH3 HIGH=0.6 nightjar.CH3 VOLUME=0.5 nightjar.CH3 PRESENCE=0.55 doubler.ON=1 od.DRIVE=0 od.LEVEL=0.85 od.ON=1 od.TONE=0.6"),
-    ("Nightjar Lead", "amp.CHANNEL=13 nightjar.CH3 GAIN=0.7 nightjar.CH3 LOW=0.5 nightjar.CH3 MID=0.65 nightjar.CH3 HIGH=0.55 nightjar.CH3 VOLUME=0.5 nightjar.CH3 PRESENCE=0.5 delay.FEEDBACK=0.35 delay.MIX=0.2 delay.ON=1 reverb.MIX=0.2 reverb.ON=1"),
-    ("Aggro Lush", "amp.CHANNEL=10 cab.DISTANCE=0.12 cab.HIGH CUT=1 cab.LOW CUT=0 cab.MIC POS=0.24 delay.ON=1 eq.125=0.433 eq.16K=0.512 eq.1K=0.568 eq.250=0.458 eq.2K=0.596 eq.4K=0.604 eq.500=0.489 eq.63=0.447 eq.8K=0.578 eq.ON=1 myna.BASS=0.432 myna.DEPTH=0.853 myna.MASTER=0.75 myna.MIDDLE=0.532 myna.OD BRIGHT=1 myna.OVERDRIVE GAIN=0.275 myna.OVERDRIVE VOLUME=0.873 myna.PRESENCE=1 myna.TREBLE=1 reverb.DECAY=0.62 reverb.MIX=0.663 reverb.ON=1 reverb.PREDELAY=0.34 reverb.SHIMMER=1 reverb.TONE=0.7"),
-    ("Fuzz Wall", "amp.GAIN=0.4 fuzz.ON=1 fuzz.SUSTAIN=0.75 fuzz.TONE=0.45 phaser.MIX=0.4 phaser.ON=1 reverb.MIX=0.25 reverb.ON=1"),
-    ("Rodent Grunge", "amp.GAIN=0.45 chorus.MIX=0.4 chorus.ON=1 chorus.RATE=0.25 dist.DIST=0.65 dist.FILTER=0.4 dist.ON=1 doubler.ON=1"),
+pub const FACTORY: [(&str, &str); 20] = [
+    ("Init", "amp.CHANNEL=5 amp.GAIN=0.5 amp.BASS=0.5 amp.MIDDLE=0.5 amp.TREBLE=0.5 amp.PRESENCE=0.5 amp.MASTER=0.5"),
+    ("Blackiron Clean", "amp.CHANNEL=6 amp.GAIN=0.3 amp.BASS=0.55 amp.MIDDLE=0.6 amp.TREBLE=0.5 amp.PRESENCE=0.4 amp.MASTER=0.8"),
+    ("Blackiron Crunch", "amp.CHANNEL=5 amp.GAIN=0.65 amp.BASS=0.5 amp.MIDDLE=0.65 amp.TREBLE=0.5 amp.PRESENCE=0.45 amp.MASTER=0.6"),
+    ("Blackiron Cranked", "amp.CHANNEL=5 amp.GAIN=0.5 amp.BASS=0.45 amp.MIDDLE=0.65 amp.TREBLE=0.5 amp.PRESENCE=0.4 amp.MASTER=0.8"),
+    ("Blackiron Lead", "amp.CHANNEL=5 amp.GAIN=0.9 amp.BASS=0.45 amp.MIDDLE=0.7 amp.TREBLE=0.45 amp.PRESENCE=0.4 amp.MASTER=0.6 od.ON=1 od.DRIVE=0 od.LEVEL=0.7 od.TONE=0.5"),
+    ("Molten Clean", "amp.CHANNEL=9 myna.NORMAL GAIN=0.35 myna.NORMAL VOLUME=0.85 myna.BASS=0.5 myna.MIDDLE=0.6 myna.TREBLE=0.5 myna.PRESENCE=0.45 myna.MASTER=0.75"),
+    ("Molten Crunch", "amp.CHANNEL=9 myna.CRUNCH=1 myna.NORMAL GAIN=0.5 myna.NORMAL VOLUME=0.5 myna.BASS=0.55 myna.MIDDLE=0.6 myna.TREBLE=0.5 myna.PRESENCE=0.5 myna.MASTER=0.75"),
+    ("Molten Rhythm", "amp.CHANNEL=10 myna.OVERDRIVE GAIN=0.6 myna.OVERDRIVE VOLUME=0.5 myna.BASS=0.5 myna.MIDDLE=0.55 myna.TREBLE=0.5 myna.PRESENCE=0.5 myna.DEPTH=0.5 myna.MASTER=0.75"),
+    ("Molten Lead", "amp.CHANNEL=10 myna.OVERDRIVE GAIN=0.8 myna.OVERDRIVE VOLUME=0.5 myna.BASS=0.5 myna.MIDDLE=0.65 myna.TREBLE=0.5 myna.PRESENCE=0.5 myna.DEPTH=0.5 myna.MASTER=0.75"),
+    ("Molten Solo", "amp.CHANNEL=10 myna.OVERDRIVE GAIN=0.85 myna.OVERDRIVE VOLUME=0.5 myna.BASS=0.5 myna.MIDDLE=0.65 myna.TREBLE=0.5 myna.PRESENCE=0.5 myna.DEPTH=0.4 myna.MASTER=0.75 delay.ON=1 delay.TIME=0.62 delay.FEEDBACK=0.35 delay.MIX=0.2 reverb.ON=1 reverb.MIX=0.2"),
+    ("Real 100W Clean", "amp.CHANNEL=9 cab.MODEL=4 myna.BASS=0.5 myna.MIDDLE=0.5 myna.TREBLE=0.5 myna.PRESENCE=0.5 myna.DEPTH=0.5 myna.NORMAL GAIN=0.5 myna.NORMAL VOLUME=0.5 myna.MASTER=0.8"),
+    ("Real 100W Crunch", "amp.CHANNEL=9 cab.MODEL=4 myna.CRUNCH=1 myna.BASS=0.5 myna.MIDDLE=0.5 myna.TREBLE=0.5 myna.PRESENCE=0.5 myna.DEPTH=0.5 myna.NORMAL GAIN=0.5 myna.NORMAL VOLUME=0.5 myna.MASTER=0.8"),
+    ("Touch Wah", "amp.CHANNEL=9 myna.NORMAL GAIN=0.4 myna.NORMAL VOLUME=0.6 myna.MIDDLE=0.6 myna.TREBLE=0.5 myna.MASTER=0.75 wah.ON=1 wah.PEDAL=0.2 wah.MODE=0.5 wah.SENS=0.7"),
+    ("Auto Wah", "amp.CHANNEL=5 amp.GAIN=0.6 amp.MIDDLE=0.6 amp.TREBLE=0.5 amp.MASTER=0.6 wah.ON=1 wah.PEDAL=0.5 wah.MODE=1 wah.RATE=0.6 wah.SENS=0.7"),
+    ("Octave Down", "amp.CHANNEL=5 amp.GAIN=0.6 amp.MIDDLE=0.6 amp.TREBLE=0.5 amp.MASTER=0.6 octave.ON=1 octave.DOWN=0.65 octave.UP=0 octave.DRY=0.75"),
+    ("Twelve String", "amp.CHANNEL=9 myna.NORMAL GAIN=0.35 myna.NORMAL VOLUME=0.85 myna.MIDDLE=0.6 myna.TREBLE=0.5 myna.MASTER=0.75 octave.ON=1 octave.DOWN=0 octave.UP=0.5 octave.DRY=0.75 reverb.ON=1 reverb.MIX=0.15"),
     ("Acoustic 1", "amp.BASS=0 amp.CHANNEL=3 amp.DEPTH=0 amp.GAIN=0.56 amp.MIDDLE=0 amp.PRESENCE=0.45 amp.TREBLE=0.73 cab.ON=0 comp.ATTACK=0.6 comp.LEVEL=0.35 comp.ON=1 comp.SUSTAIN=0.25 reverb.DECAY=0.2 reverb.MIX=0.32 reverb.MOD=0.2 reverb.ON=1 reverb.PREDELAY=0.05 reverb.SIZE=0.5"),
     ("Acoustic 2", "amp.BASS=0.2 amp.CHANNEL=3 amp.DEPTH=0 amp.GAIN=0.85 amp.MIDDLE=0.87 amp.PRESENCE=0.36 amp.TREBLE=1 cab.ON=0 comp.ATTACK=0.6 comp.LEVEL=0.35 comp.ON=1 comp.SUSTAIN=0.25 reverb.DECAY=0.35 reverb.MIX=0.35 reverb.MOD=0.2 reverb.ON=1 reverb.PREDELAY=0.05 reverb.SIZE=0.5"),
-    ("Acoustic 3", "amp.ATTACK=1 amp.CHANNEL=3 amp.DECAY=1 amp.DEPTH=0.5 amp.DYNAMIC=1 amp.GAIN=0.5 amp.MIDDLE=0.5 amp.PRESENCE=0.4 amp.TREBLE=0.5 cab.ON=0 comp.ATTACK=0.6 comp.LEVEL=0.35 comp.ON=1 comp.SUSTAIN=0.25 reverb.DECAY=0.35 reverb.MIX=0.15 reverb.MOD=0.2 reverb.ON=1 reverb.PREDELAY=0.05 reverb.SIZE=0.5"),
+    ("Acoustic 3", "amp.CHANNEL=3 amp.DECAY=1 amp.DEPTH=0.5 amp.GAIN=0.5 amp.MIDDLE=0.5 amp.PRESENCE=0.4 amp.TREBLE=0.5 cab.ON=0 comp.ATTACK=0.6 comp.LEVEL=0.35 comp.ON=1 comp.SUSTAIN=0.25 reverb.DECAY=0.35 reverb.MIX=0.15 reverb.MOD=0.2 reverb.ON=1 reverb.PREDELAY=0.05 reverb.SIZE=0.5"),
     ("Acoustic Lake", "amp.BASS=0.625 amp.BRIGHT=1 amp.CHANNEL=3 amp.DEPTH=0.8 amp.GAIN=0.763 amp.MASTER=0.458 amp.MIDDLE=0.537 amp.PRESENCE=0.678 amp.TREBLE=0.657 cab.DISTANCE=0.12 cab.HIGH CUT=1 cab.LOW CUT=0 cab.MIC POS=0.24 delay.ON=1 eq.125=0.836 eq.16K=0.794 eq.1K=0.164 eq.250=0.794 eq.2K=0.193 eq.4K=0.296 eq.500=0.675 eq.63=0.754 eq.8K=0.689 reverb.DECAY=0.62 reverb.MIX=0.663 reverb.ON=1 reverb.PREDELAY=0.34 reverb.SHIMMER=1 reverb.TONE=0.7"),
 ];
 
@@ -60,8 +54,13 @@ pub fn parse_spec(spec: &str) -> State {
     d
 }
 
-/// Factory presets renamed when LEAD II was retired into the MYNA: (old name, new name).
-const RENAMED: [(&str, &str); 2] = [("Lead II Rhythm", "Myna Rhythm"), ("Lead II Solo", "Myna Solo")];
+/// Factory presets renamed, when LEAD II was retired into what is now the MOLTEN and when the amps got their Tube Foundry
+/// names: (old name, new name).
+const RENAMED: [(&str, &str); 11] = [
+    ("Lead II Rhythm", "Molten Rhythm"), ("Lead II Solo", "Molten Solo"),
+    ("Kestrel Clean", "Blackiron Clean"), ("Kestrel Crunch", "Blackiron Crunch"), ("Kestrel Cranked", "Blackiron Cranked"), ("Kestrel Lead", "Blackiron Lead"),
+    ("Myna Clean", "Molten Clean"), ("Myna Crunch", "Molten Crunch"), ("Myna Rhythm", "Molten Rhythm"), ("Myna Lead", "Molten Lead"), ("Myna Solo", "Molten Solo"),
+];
 
 /// A factory preset's current name, for a name saved before it was renamed.
 pub fn current_name(name: &str) -> &str {
@@ -77,19 +76,24 @@ pub fn is_factory(name: &str) -> bool {
     FACTORY.iter().any(|(n, _)| *n == name)
 }
 
-/// `%AppData%\Jwala`. On first use, a folder left by the old name (`TubeForge`) is moved
-/// here, and its settings file renamed, so user presets and the last state carry over.
+/// Where presets and settings are kept, apart from the original Jwala's: `%AppData%\\Tube Foundry` on Windows,
+/// `~/.config/Tube Foundry` elsewhere. (The original falls back to the temp folder there, which is emptied at every
+/// reboot, taking the presets with it.)
 pub fn app_dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("Jwala");
-    static MIGRATE: std::sync::Once = std::sync::Once::new();
-    MIGRATE.call_once(|| {
-        let old = base.join("TubeForge");
-        if !dir.exists() && old.is_dir() && std::fs::rename(&old, &dir).is_ok() {
-            let _ = std::fs::rename(dir.join("tubeforge-rs.json"), dir.join("jwala-rs.json"));
-        }
-    });
-    dir
+    let home = || std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"));
+    ["APPDATA", "XDG_CONFIG_HOME"]
+        .iter()
+        .find_map(|v| std::env::var_os(v).filter(|d| !d.is_empty()).map(PathBuf::from))
+        .or_else(home)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Tube Foundry")
+}
+
+/// The user's music folder, where the recorder keeps its takes.
+pub fn music_dir() -> PathBuf {
+    let home = ["HOME", "USERPROFILE"].iter().find_map(|v| std::env::var_os(v).filter(|d| !d.is_empty())).map(PathBuf::from).unwrap_or_else(app_dir);
+    let music = home.join("Music");
+    if music.is_dir() { music } else { home }
 }
 
 fn user_dir() -> PathBuf {
@@ -112,9 +116,58 @@ pub fn user_names() -> Vec<String> {
 pub fn load_user(name: &str) -> Option<State> {
     let text = std::fs::read_to_string(user_dir().join(format!("{name}.json"))).ok()?;
     let mut st: State = serde_json::from_str(&text).ok()?;
-    // presets saved on LEAD II open on the MYNA's OVERDRIVE channel, sounding the same
-    crate::spec::retire_lead_ii(&mut st);
+    crate::spec::update_state(&mut st);
+    upgrade(&mut st);
     Some(st)
+}
+
+/// Brings settings saved by an earlier rebuild up to date, keeping how they sound.
+pub fn upgrade(st: &mut State) {
+    lift_treble(st);
+    split_mics(st);
+    // up to 1.0 INPUT was what drove the amp: that stays as it was set, and INPUT now only turns the sound up and down
+    if let (Some(v), None) = (st.get("global.INPUT").copied(), st.get("global.GUITAR")) {
+        st.insert("global.GUITAR".into(), v);
+    }
+}
+
+/// Settings saved when both mics were on one speaker (up to rebuild.3): the pair swaps over, so that MIC 1 is the one on the
+/// left, and its mic goes on the speaker next to the other's. Full states only.
+fn split_mics(st: &mut State) {
+    if !st.contains_key("cab.DISTANCE") || st.contains_key("cab.SPEAKER 2") {
+        return;
+    }
+    // switching from an acoustic preset to another head used to leave the cab off
+    if st.get("cab.ON") == Some(&0.0) && st.get("amp.CHANNEL").is_some_and(|&c| c != crate::spec::ACOUSTIC as f32) {
+        st.insert("cab.ON".into(), 1.0);
+    }
+    let get = |k: &str, d: f32| st.get(k).copied().unwrap_or(d);
+    let (one, two) = (get("cab.MIC 1", 0.0), get("cab.MIC 2", 4.0));
+    let at = get("cab.SPEAKER", 0.0);
+    let mut new = vec![("cab.SPEAKER 2", at), ("cab.SPEAKER", if at as i32 % 2 == 0 { at + 1.0 } else { at - 1.0 })];
+    if two > 0.0 {
+        new.extend([("cab.MIC 1", two - 1.0), ("cab.MIC 2", one + 1.0), ("cab.BLEND", 1.0 - get("cab.BLEND", 0.3))]);
+        new.extend([("cab.MIC POS", get("cab.MIC 2 POS", 0.5)), ("cab.MIC 2 POS", get("cab.MIC POS", 0.3))]);
+        new.extend([("cab.DISTANCE", get("cab.MIC 2 DISTANCE", 0.15)), ("cab.MIC 2 DISTANCE", get("cab.DISTANCE", 0.15))]);
+        new.extend([("cab.ANGLE", get("cab.MIC 2 ANGLE", 0.0)), ("cab.MIC 2 ANGLE", get("cab.ANGLE", 0.0))]);
+    } else {
+        new.extend([("cab.MIC 1", one), ("cab.BLEND", get("cab.BLEND", 0.7))]);
+    }
+    st.extend(new.into_iter().map(|(k, v)| (k.to_string(), v)));
+}
+
+/// Settings saved before TREBLE was recentred (rebuild.3: the amps are 4 dB darker on top, the WREN 6 dB): turns the knobs up
+/// so they sound as they did, as far as the knobs go. Full states only; those have every cab knob.
+fn lift_treble(st: &mut State) {
+    if !st.contains_key("cab.DISTANCE") || st.contains_key("cab.BLEND") {
+        return;
+    }
+    let wren = st.get("amp.CHANNEL").copied() == Some(crate::spec::ACOUSTIC as f32);
+    for (k, up) in [("amp.TREBLE", if wren { 0.3 } else { 0.35 }), ("myna.TREBLE", 0.35)] {
+        if let Some(v) = st.get_mut(k) {
+            *v = (*v + up).min(1.0);
+        }
+    }
 }
 
 /// Strips characters that can't be in a file name.

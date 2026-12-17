@@ -4,7 +4,9 @@
 
 mod assets;
 mod cpu;
+mod dock;
 mod gpu;
+mod mic_art;
 mod pages;
 mod painter;
 mod renderer;
@@ -62,7 +64,7 @@ impl Editor for TubeEditor {
         let handle = Window::open_parented(
             &Parent(parent),
             WindowOpenOptions {
-                title: "Jwala".into(),
+                title: "Tube Foundry".into(),
                 size: baseview::Size::new(w as f64, h as f64),
                 scale: if host_scale > 0.0 { WindowScalePolicy::ScaleFactor(host_scale as f64) } else { WindowScalePolicy::SystemScaleFactor },
                 gl_config: None,
@@ -89,6 +91,10 @@ impl Editor for TubeEditor {
 /// Something clickable, recorded while drawing.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Hit {
+    /// The input meter: clicking it clears the overload light.
+    MeterIn,
+    /// The recorder's dock.
+    Rec(dock::Rec),
     Knob(Knob),
     /// A graphic EQ slider (its track is in `App::fader_tracks`).
     Fader(Knob),
@@ -104,24 +110,30 @@ pub enum Hit {
     Save,
     Tuner,
     Channel(u8),
-    /// A head in the amp page's HEAD dropdown (`spec::HEAD_*`): 0 Onyx, 1 KESTREL K-800, 2 WREN, 3 ORIOLE, 4 MYNA,
-    /// 5 NIGHTJAR.
+    /// A head in the amp page's HEAD dropdown (`spec::HEAD_*`).
     AmpModel(u8),
     /// Opens/closes the amp page's HEAD dropdown.
     HeadMenu,
     Bright,
+    KBright,
     /// The KESTREL K-800's STANDBY toggle.
     Standby,
-    /// The ORIOLE's power-mode toggle: 0 FULL, 1 STANDBY, 2 HALF.
-    PowerMode(u8),
     /// The MYNA's BRIGHT (0) and CRUNCH (1) toggles.
     MynaSwitch(u8),
-    /// The WREN (acoustic channel)'s DECAY / ATTACK / DYNAMIC switch.
-    Acoustic(u8),
+    /// The WREN (acoustic channel)'s DECAY switch.
+    Decay,
+    /// The wah's TAP switch.
+    WahTap,
     CabOn,
     CabModel(u8),
+    /// A speaker, for the panel's mic to go on; which mic the panel edits; that mic's type (0 = off, else type + 1); MIC 2's polarity.
+    Speaker(u8),
+    MicTab(u8),
+    MicKind(u8),
+    MicPhase,
     LoadIr,
-    Mic,
+    /// The mic itself, 0 or 1.
+    Mic(u8),
     RefDown,
     RefUp,
     TunerMute,
@@ -158,6 +170,9 @@ pub enum Field {
     DeviceIn,
     DeviceChannel,
     DeviceOut,
+    Buffer,
+    Rate,
+    RecOffset,
 }
 
 /// The standalone's audio host and its settings page state.
@@ -190,6 +205,11 @@ enum Drag {
     /// `grab`: where on the thumb it was picked up, so it doesn't jump.
     Fader { knob: Knob, track: Rect, grab: f32 },
     Resize { start: (f32, f32), size: (u32, u32) },
+    /// A slider in the dock, the tempo, or the timeline: where it was grabbed.
+    RecSlider { hit: Hit, track: Rect },
+    RecTempo { y: f32, bpm: f32 },
+    RecRuler { from: f32, moved: bool },
+    RecLane { track: u8, from: f32, moved: bool },
     Press,
 }
 
@@ -231,11 +251,8 @@ pub struct App {
     pub page: usize,
     pub tuner_open: bool,
     /// The last channel used on each head, restored when the amp page switches back to it.
-    onyx_channel: i32,
     k800_channel: i32,
-    oriole_channel: i32,
     myna_channel: i32,
-    nightjar_channel: i32,
     pub tuner: Tuner,
     pub needle: f64,
     pub strobe_phase: f64,
@@ -260,6 +277,30 @@ pub struct App {
     pub dirty: bool,
     pub message: Option<(String, Instant)>,
     last_tap: Option<Instant>,
+    last_wah_tap: Option<Instant>,
+    /// The recorder's tracks are up; how far up they have slid (0..1); the part of the timeline in view if it has been
+    /// zoomed; the dock's sliders as drawn; taps on its TAP.
+    pub dock_open: bool,
+    pub dock: f32,
+    dock_at: Instant,
+    pub rec_view: Option<(f64, f64)>,
+    pub rec_sliders: Vec<(Hit, Rect)>,
+    rec_taps: Vec<Instant>,
+    /// RENDER's menu is open.
+    pub render_menu: bool,
+    /// A track's menu: which track, and where it was right clicked.
+    pub track_menu: Option<(u8, f32, f32)>,
+    /// The track being slid, where it would start, and when it was let go (it is drawn there until it is).
+    pub slide: Option<(usize, i64, Option<Instant>)>,
+    /// The app's own settings while a track's are loaded in their place, and whether they had been changed; they come back
+    /// when the track is let go.
+    own: Option<(crate::standalone::recorder::Sound, bool)>,
+    /// When the recorder was last told the settings.
+    told: Instant,
+    /// A tooltip to draw over the page.
+    pub tip: Option<(Rect, [String; 2])>,
+    /// The mic the cab page's controls are for: 0 or 1.
+    pub mic_tab: u8,
     save_at: Option<Instant>,
     restored: bool,
     shift: bool,
@@ -287,6 +328,7 @@ pub struct App {
 /// What an open file dialog is choosing.
 #[derive(Clone, Copy)]
 enum Pick {
+    Track(u8),
     Ir,
     Di,
 }
@@ -322,11 +364,8 @@ impl App {
             atlas: text::Atlas::default(),
             page: 0,
             tuner_open: false,
-            onyx_channel: 1,
             k800_channel: crate::spec::K800_HIGH,
-            oriole_channel: crate::spec::ORIOLE_DIRTY,
             myna_channel: crate::spec::MYNA_OVERDRIVE,
-            nightjar_channel: crate::spec::NIGHTJAR_LEAD,
             tuner: Tuner::default(),
             needle: 0.0,
             strobe_phase: 0.0,
@@ -343,10 +382,24 @@ impl App {
             menu: None,
             head_menu: false,
             dialog: None,
-            preset_name: if preset_name.is_empty() { "Classic Crunch".into() } else { preset_name },
+            preset_name: if preset_name.is_empty() { "Blackiron Crunch".into() } else { preset_name },
             dirty: false,
             message: None,
             last_tap: None,
+            last_wah_tap: None,
+            dock_open: false,
+            dock: 0.0,
+            dock_at: Instant::now(),
+            rec_view: None,
+            rec_sliders: Vec::new(),
+            rec_taps: Vec::new(),
+            render_menu: false,
+            track_menu: None,
+            slide: None,
+            own: None,
+            told: Instant::now(),
+            tip: None,
+            mic_tab: 0,
             save_at: None,
             restored: false,
             shift: false,
@@ -377,6 +430,8 @@ impl App {
         for m in [&self.shared.meter_in, &self.shared.meter_l, &self.shared.meter_r] {
             ((20.0 * (m.load(Ordering::Relaxed) + 1e-6).log10() / 3.75).floor() as i32).hash(&mut h);
         }
+        self.shared.block_size.load(Ordering::Relaxed).hash(&mut h);
+        (self.shared.in_clips.load(Ordering::Relaxed), self.shared.in_over.load(Ordering::Relaxed), (self.shared.in_peak.load(Ordering::Relaxed) * 200.0) as i32).hash(&mut h);
         ((self.shared.cpu.load(Ordering::Relaxed) * 100.0).round() as i32).hash(&mut h);
         h.finish()
     }
@@ -389,11 +444,15 @@ impl App {
         for v in [st.input, st.gate, st.output, st.amp.gain, st.amp.bass, st.amp.middle, st.amp.treble, st.amp.presence, st.amp.depth, st.amp.master] {
             v.to_bits().hash(&mut h);
         }
-        (st.amp.channel, st.amp.bright, st.cab.enabled, st.cab.model).hash(&mut h);
-        for v in st.amp.oriole.iter().chain(st.amp.myna.iter()).chain(st.amp.nightjar.iter()) {
+        (st.amp.channel, st.amp.bright, st.amp.k800_bright, st.cab.enabled, st.cab.setup.model).hash(&mut h);
+        (self.params.mic1.value(), self.params.mic2.value(), self.params.mic_phase.value(), self.params.cab_speaker[0].value(), self.params.cab_speaker[1].value(), self.mic_tab).hash(&mut h);
+        for k in &self.params.cab {
+            k.value().to_bits().hash(&mut h);
+        }
+        for v in st.amp.myna.iter() {
             v.to_bits().hash(&mut h);
         }
-        (st.amp.standby, st.amp.half_power, st.amp.myna_bright, st.amp.myna_crunch, st.amp.myna_od_bright).hash(&mut h);
+        (st.amp.standby, st.amp.decay, st.amp.myna_bright, st.amp.myna_crunch, st.amp.myna_od_bright).hash(&mut h);
         for v in [st.cab.mic_pos, st.cab.distance, st.cab.low_cut, st.cab.high_cut].iter().chain(st.eq.p.iter()) {
             v.to_bits().hash(&mut h);
         }
@@ -411,16 +470,22 @@ impl App {
         if let Some(a) = &self.audio {
             (a.host.running(), a.host.status(), a.error.clone(), a.pending.as_ref().map(|p| format!("{p:?}")), a.asio_inputs.len()).hash(&mut h);
         }
-        (self.page, self.tuner_open, self.preset_name.as_str(), self.dirty).hash(&mut h);
+        (self.page, self.tuner_open, self.preset_name.as_str(), self.dirty, self.render_menu, self.slide.map(|s| s.1)).hash(&mut h);
+        self.track_menu.map(|(t, x, y)| (t, x.to_bits(), y.to_bits())).hash(&mut h);
         (format!("{:?}{:?}", self.hot, self.pressed), self.menu.as_ref().map(|m| (m.items.len(), m.scroll)), self.head_menu).hash(&mut h);
         (self.dialog.as_ref().map(|d| d.text.clone()), self.message.as_ref().map(|m| m.0.clone())).hash(&mut h);
+        if let Some(r) = self.recorder() {
+            (r.changes.load(Ordering::Relaxed), r.pos(), self.dock_open, self.dock.to_bits(), r.undo_left.load(Ordering::Relaxed), r.loading.load(Ordering::Relaxed)).hash(&mut h);
+        }
         self.params.persisted.read().unwrap().editor_size.hash(&mut h);
         h.finish()
     }
 
     /// Something on screen moves by itself: the tuner, the tap-tempo LED, the dialog's caret.
     fn animating(&self) -> bool {
-        self.tuner_open || self.dialog.is_some() || (self.page == 4 && self.params.post[3].on.value()) || self.tubes_changing()
+        use crate::standalone::recorder::State;
+        let rolling = self.recorder().is_some_and(|r| r.state() != State::Stopped);
+        rolling || self.dock != self.dock_open as i32 as f32 || self.tuner_open || self.dialog.is_some() || (self.page == 4 && self.params.post[3].on.value()) || (self.page == 0 && self.params.pre.iter().any(|f| f.spec.id == "wah" && f.on.value())) || self.tubes_changing()
     }
 
     /// Whether the power is on (always, in a plugin, where the host runs audio).
@@ -437,6 +502,10 @@ impl App {
     /// Drawing without a GPU (a software adapter or the CPU renderer).
     pub fn software_render(&self) -> bool {
         self.renderer.as_ref().is_some_and(|r| r.software())
+    }
+
+    pub fn recorder(&self) -> Option<&Arc<crate::standalone::recorder::Recorder>> {
+        self.shared.recorder.get()
     }
 
     /// Pixel size of an image asset (1x1 if missing).
@@ -509,6 +578,14 @@ impl App {
     }
 
     /// Something the user changed: mark the preset as edited and schedule a save (standalone).
+    /// Switches the cab on when one of its controls is used (not on the acoustic, which has no speaker).
+    fn hear_cab(&mut self) {
+        let p = self.params.clone();
+        if !p.cab_on.value() && p.channel.value() != crate::spec::ACOUSTIC {
+            self.set_bool(&p.cab_on, true);
+        }
+    }
+
     pub fn changed(&mut self) {
         self.dirty = true;
         self.save_at = Some(Instant::now() + Duration::from_millis(600));
@@ -518,7 +595,7 @@ impl App {
     /// Presets leave the global input/gate/output alone unless `globals` is set.
     fn apply_state(&mut self, st: &presets::State, globals: bool) {
         let mut st = st.clone();
-        crate::spec::retire_lead_ii(&mut st);
+        crate::spec::update_state(&mut st);
         let st = &st;
         let mut full = TubeParams::default().to_map();
         if !globals {
@@ -568,6 +645,22 @@ impl App {
         self.last_tap = Some(now);
     }
 
+    /// Tap tempo on the wah: one sweep per tap, with the pedal set to AUTO.
+    pub fn wah_tap(&mut self) {
+        let now = Instant::now();
+        if let Some(prev) = self.last_wah_tap {
+            let dt = now.duration_since(prev).as_secs_f64();
+            let (lo, hi) = crate::spec::WAH_RATE;
+            if dt > 0.9 / hi && dt < 1.1 / lo {
+                if let Some(i) = crate::spec::PRE.iter().position(|e| e.id == "wah") {
+                    self.knob_once(Knob::Pre(i, 2), ((1.0 / dt / lo).ln() / (hi / lo).ln()) as f32);
+                    self.knob_once(Knob::Pre(i, 1), 1.0);
+                }
+            }
+        }
+        self.last_wah_tap = Some(now);
+    }
+
     /// Opens a .wav file dialog on its own thread; `poll_picker` handles the answer. A dialog run
     /// from inside an event handler would pump this window's messages in its modal loop, and
     /// baseview's re-entered handler panics (the "already borrowed" abort that took hosts down).
@@ -577,7 +670,7 @@ impl App {
         }
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let path = rfd::FileDialog::new().set_title(title).add_filter(filter, &["wav"]).pick_file();
+            let path = rfd::FileDialog::new().set_title(title).add_filter(filter, if matches!(kind, Pick::Track(_)) { &["wav", "mp3", "flac", "WAV", "MP3", "FLAC"][..] } else { &["wav", "WAV"][..] }).pick_file();
             let _ = tx.send(path.map(|p| p.to_string_lossy().into_owned()));
         });
         self.picker = Some((kind, rx));
@@ -600,6 +693,14 @@ impl App {
         };
         match kind {
             Pick::Ir => self.load_ir(path),
+            Pick::Track(t) => {
+                if self.recorder().and_then(|r| r.selected()) == Some(t as usize) {
+                    self.let_go(false);
+                }
+                if let Some(r) = self.recorder() {
+                    r.load(t as usize, path.into());
+                }
+            }
             Pick::Di => {
                 if let Some(p) = self.audio.as_mut().and_then(|a| a.pending.as_mut()) {
                     p.di_file = path;
@@ -640,7 +741,8 @@ impl App {
         if !saved.ir_path.is_empty() && self.shared.user_ir.lock().unwrap().is_none() && self.shared.load_user_ir(&saved.ir_path).is_ok() {
             self.params.persisted.write().unwrap().ir_path = saved.ir_path.clone();
         }
-        if let Some(st) = saved.state {
+        if let Some(mut st) = saved.state {
+            presets::upgrade(&mut st);
             self.apply_state(&st, true);
         } else if let Some(st) = presets::get(&self.preset_name) {
             self.apply_state(&st, false);
@@ -649,6 +751,11 @@ impl App {
             self.preset_name = presets::current_name(&saved.preset).to_string();
         }
         self.dirty = false;
+        // the recorder, before the audio that plays it
+        let dir = presets::music_dir().join("Tube Foundry Recordings");
+        let _ = self.shared.recorder.set(crate::standalone::recorder::Recorder::start(dir, presets::app_dir().join("recorder.json")));
+        self.dock_open = saved.dock_open;
+        self.dock = saved.dock_open as i32 as f32;
         // power is on by default: start audio with the last device
         let settings = saved.audio.map(crate::standalone::AudioSettings::for_this_os).unwrap_or_else(crate::standalone::AudioSettings::first_run);
         self.audio = Some(Audio {
@@ -669,15 +776,7 @@ impl App {
         if !crate::NO_AUDIO.load(Ordering::Relaxed) {
             self.start_audio();
         }
-        crate::standalone::update::cleanup();
-        if let Some(note) = crate::standalone::update::take_note() {
-            self.flash(note);
-        }
-        if let Some(a) = &self.audio {
-            if a.auto_update {
-                a.updater.check();
-            }
-        }
+        // (no update check: the releases page has the original Jwala, which would replace this build)
     }
 
     // ------------------------------------------------------------------ self-update (standalone)
@@ -705,7 +804,7 @@ impl App {
                 a.update_note = "up to date".into();
                 if manual {
                     a.update_manual = false;
-                    self.flash(format!("Jwala v{} is up to date", crate::standalone::update::VERSION));
+                    self.flash(format!("Tube Foundry v{} is up to date", crate::standalone::update::VERSION));
                 }
             }
             Status::Checking => a.update_note.clear(),
@@ -797,7 +896,7 @@ impl App {
                 let count = if f == Field::AsioInput {
                     a.asio_inputs.len()
                 } else if p.driver == crate::standalone::Driver::Jack {
-                    2 // cpal's JACK client has two input ports
+                    2 // the interface's first two inputs
                 } else {
                     a.devices.inputs.iter().find(|(n, _)| *n == p.input_device).or(a.devices.inputs.first()).map(|(_, c)| *c).unwrap_or(2)
                 };
@@ -812,6 +911,12 @@ impl App {
                     p.input_channel = 0;
                 }
             }
+            Field::Buffer | Field::Rate => {
+                let (list, v): (&[u32], &mut u32) = if f == Field::Buffer { (&crate::standalone::BUFFERS, &mut p.buffer) } else { (&crate::standalone::RATES, &mut p.rate) };
+                let i = list.iter().position(|x| x == v).unwrap_or(0) as i32 + dir as i32;
+                *v = list[i.clamp(0, list.len() as i32 - 1) as usize];
+            }
+            Field::RecOffset => p.rec_offset = (p.rec_offset + dir as i32).clamp(-100, 100),
             Field::DeviceOut => {
                 if let Some(n) = step(&a.devices.outputs, &p.output_device, dir) {
                     p.output_device = n;
@@ -823,6 +928,12 @@ impl App {
     fn apply_audio(&mut self) {
         let Some(a) = self.audio.as_mut() else { return };
         let Some(p) = a.pending.clone() else { return };
+        if p.input_channel != a.settings.input_channel {
+            // another input chosen here goes for all the tracks
+            if let Some(r) = self.shared.recorder.get() {
+                r.tracks.iter().for_each(|t| t.input.store(crate::standalone::recorder::DEFAULT_INPUT, Ordering::Relaxed));
+            }
+        }
         a.settings = p;
         self.start_audio();
         let ok = self.audio_running();
@@ -836,12 +947,17 @@ impl App {
 
     fn save_now(&mut self) {
         self.save_at = None;
-        let ir = self.params.persisted.read().unwrap().ir_path.clone();
+        if let Some(r) = self.recorder() {
+            r.save();
+        }
+        // (a track's settings are kept with the track)
+        let own = self.own.as_ref().map(|(s, _)| s.clone()).unwrap_or_else(|| self.sound_now());
         save_ui_state(&UiState {
-            state: self.shared.standalone.load(Ordering::Relaxed).then(|| self.params.to_map()),
-            preset: self.preset_name.clone(),
-            ir_path: ir,
+            state: self.shared.standalone.load(Ordering::Relaxed).then_some(own.state),
+            preset: own.preset,
+            ir_path: own.ir_path,
             page: self.page,
+            dock_open: self.dock_open,
             audio: self.audio.as_ref().map(|a| a.settings.clone()),
             auto_update: self.audio.as_ref().is_some_and(|a| a.auto_update),
             skipped_version: self.audio.as_ref().map(|a| a.skipped_version.clone()).unwrap_or_default(),
@@ -865,6 +981,14 @@ impl App {
             self.head_menu = false;
             return;
         }
+        if self.render_menu && !matches!(hit, Some(Hit::Rec(dock::Rec::RenderAs(_) | dock::Rec::Render) | Hit::Block)) {
+            self.render_menu = false;
+            return;
+        }
+        if self.track_menu.is_some() && !matches!(hit, Some(Hit::Rec(dock::Rec::Act(_)) | Hit::Block)) {
+            self.track_menu = None;
+            return;
+        }
         let Some(hit) = hit else { return };
         let now = Instant::now();
         let double = matches!(self.last_click, Some((t, h)) if h == hit && now.duration_since(t) < Duration::from_millis(400));
@@ -872,6 +996,11 @@ impl App {
         self.pressed = Some(hit);
         let p = self.params.clone();
         match hit {
+            Hit::Rec(r) => self.rec_down(r, x, y, double),
+            Hit::MeterIn => {
+                self.shared.in_clips.store(0, Ordering::Relaxed);
+                self.shared.in_peak.store(0.0, Ordering::Relaxed);
+            }
             Hit::Knob(k) => {
                 if double {
                     self.knob_once(k, p.knob_spec(k).default);
@@ -912,6 +1041,10 @@ impl App {
                 self.changed();
                 self.drag = Some(Drag::Press);
             }
+            Hit::WahTap => {
+                self.wah_tap();
+                self.drag = Some(Drag::Press);
+            }
             Hit::Tap => {
                 self.tap();
                 self.drag = Some(Drag::Press);
@@ -941,28 +1074,25 @@ impl App {
             Hit::HeadMenu => self.head_menu = !self.head_menu,
             Hit::AmpModel(m) => {
                 self.head_menu = false;
-                use crate::spec::{head_of, ACOUSTIC, HEAD_K800, HEAD_MYNA, HEAD_NIGHTJAR, HEAD_ONYX, HEAD_ORIOLE};
+                use crate::spec::{head_of, ACOUSTIC, HEAD_K800, HEAD_MYNA};
                 let cur = p.channel.value();
                 let head = head_of(cur);
                 if m as usize != head {
-                    // remember where this head was, go back to where the other one was (the WREN has one channel)
                     match head {
-                        HEAD_ONYX => self.onyx_channel = cur,
                         HEAD_K800 => self.k800_channel = cur,
-                        HEAD_ORIOLE => self.oriole_channel = cur,
                         HEAD_MYNA => self.myna_channel = cur,
-                        HEAD_NIGHTJAR => self.nightjar_channel = cur,
                         _ => {}
                     }
                     let to = match m as usize {
-                        HEAD_ONYX => self.onyx_channel,
                         HEAD_K800 => self.k800_channel,
-                        HEAD_ORIOLE => self.oriole_channel,
                         HEAD_MYNA => self.myna_channel,
-                        HEAD_NIGHTJAR => self.nightjar_channel,
                         _ => ACOUSTIC,
                     };
                     self.set_int(&p.channel, to);
+                    // the acoustic presets play without the cab; an electric amp is all fizz that way
+                    if cur == crate::spec::ACOUSTIC && to != cur {
+                        self.set_bool(&p.cab_on, true);
+                    }
                     self.changed();
                 }
             }
@@ -974,15 +1104,6 @@ impl App {
                 self.set_bool(&p.standby, !p.standby.value());
                 self.changed();
             }
-            Hit::PowerMode(m) => {
-                if m == 1 {
-                    self.set_bool(&p.standby, true);
-                } else {
-                    self.set_bool(&p.standby, false);
-                    self.set_bool(&p.half_power, m == 2);
-                }
-                self.changed();
-            }
             Hit::MynaSwitch(i) => {
                 // the one BRIGHT toggle acts on the selected channel
                 let od = p.channel.value() == crate::spec::MYNA_OVERDRIVE;
@@ -990,9 +1111,31 @@ impl App {
                 self.set_bool(sw, !sw.value());
                 self.changed();
             }
-            Hit::Acoustic(i) => {
-                let sw = [&p.decay, &p.attack, &p.dynamic][i as usize];
-                self.set_bool(sw, !sw.value());
+            Hit::Decay => {
+                self.set_bool(&p.decay, !p.decay.value());
+                self.changed();
+            }
+            Hit::KBright => {
+                self.set_bool(&p.k800_bright, !p.k800_bright.value());
+                self.changed();
+            }
+            Hit::Speaker(i) => {
+                self.hear_cab();
+                self.set_int(&p.cab_speaker[self.mic_tab as usize & 1], i as i32);
+                self.changed();
+            }
+            Hit::MicTab(i) => self.mic_tab = i,
+            Hit::MicKind(k) => {
+                self.hear_cab();
+                if self.mic_tab == 1 {
+                    self.set_int(&p.mic2, k as i32);
+                } else {
+                    self.set_int(&p.mic1, (k as i32 - 1).max(0));
+                }
+                self.changed();
+            }
+            Hit::MicPhase => {
+                self.set_bool(&p.mic_phase, !p.mic_phase.value());
                 self.changed();
             }
             Hit::CabOn => {
@@ -1003,13 +1146,16 @@ impl App {
                 if m == 3 && self.shared.user_ir.lock().unwrap().is_none() {
                     self.pick_file(Pick::Ir, "Load a cabinet impulse response", "Impulse responses");
                 } else {
+                    self.hear_cab();
                     self.set_int(&p.cab_model, m as i32);
                     self.changed();
                 }
             }
             Hit::LoadIr => self.pick_file(Pick::Ir, "Load a cabinet impulse response", "Impulse responses"),
-            Hit::Mic => {
-                self.setter().begin_set_parameter(&p.cab[0]);
+            Hit::Mic(t) => {
+                self.hear_cab();
+                self.mic_tab = t;
+                self.setter().begin_set_parameter(&p.cab[pages::mic_knobs(self.mic_tab)[0]]);
                 self.drag = Some(Drag::Mic);
                 self.mouse_move(x, y);
             }
@@ -1108,7 +1254,7 @@ impl App {
             Some(Drag::Mic) => {
                 if let Some(v) = pages::mic_value(self, x) {
                     let p = self.params.clone();
-                    self.setter().set_parameter(&p.cab[0], v);
+                    self.setter().set_parameter(&p.cab[pages::mic_knobs(self.mic_tab)[0]], v);
                     self.changed();
                 }
             }
@@ -1122,15 +1268,48 @@ impl App {
                     self.resize_requested = Some(Instant::now());
                 }
             }
+            Some(Drag::RecSlider { .. } | Drag::RecTempo { .. } | Drag::RecRuler { .. } | Drag::RecLane { .. }) => self.rec_drag(x, y),
             _ => self.hot = self.hit_at(x, y),
         }
+    }
+
+    /// On a track: its menu. On the ruler: the box goes.
+    fn right_down(&mut self) {
+        let (x, y) = self.mouse;
+        if self.drag.is_some() || self.menu.is_some() || self.head_menu {
+            return;
+        }
+        self.render_menu = false;
+        self.track_menu = None;
+        let hit = self.hit_at(x, y);
+        let Some(r) = self.recorder().cloned() else { return };
+        if hit == Some(Hit::Rec(dock::Rec::Ruler)) {
+            r.unmark();
+            self.save_at = Some(Instant::now() + Duration::from_millis(600));
+        } else if let (Some(Hit::Rec(_)), Some(t)) = (hit, dock::track_at(self, y)) {
+            self.track_menu = Some((t as u8, x, y));
+        }
+        self.hot = None;
     }
 
     fn mouse_up(&mut self) {
         let p = self.params.clone();
         match self.drag.take() {
             Some(Drag::Knob { knob, .. } | Drag::Fader { knob, .. }) => self.setter().end_set_parameter(p.knob(knob)),
-            Some(Drag::Mic) => self.setter().end_set_parameter(&p.cab[0]),
+            Some(Drag::Mic) => self.setter().end_set_parameter(&p.cab[pages::mic_knobs(self.mic_tab)[0]]),
+            Some(Drag::RecRuler { from, moved: false }) => {
+                // a click: the playhead goes there
+                if let Some(r) = self.recorder() {
+                    r.seek(dock::time_at(self, r, from, r.grid()));
+                }
+            }
+            Some(Drag::RecLane { track, moved: false, .. }) => self.select_track(track as usize),
+            Some(Drag::RecLane { .. }) => {
+                if let (Some((t, to, None)), Some(r)) = (self.slide, self.recorder()) {
+                    r.edit(t, crate::standalone::recorder::Edit::Move(to));
+                    self.slide = Some((t, to, Some(Instant::now())));
+                }
+            }
             _ => {}
         }
         self.pressed = None;
@@ -1142,7 +1321,11 @@ impl App {
             menu.scroll = if dy < 0.0 { (menu.scroll + 1).min(menu.items.len().saturating_sub(1)) } else { menu.scroll.saturating_sub(1) };
             return;
         }
-        if let Some(Hit::Knob(k) | Hit::Fader(k)) = self.hit_at(self.mouse.0, self.mouse.1) {
+        let at = self.hit_at(self.mouse.0, self.mouse.1);
+        if let Some(Hit::Rec(r)) = at {
+            return self.rec_wheel(r, dy);
+        }
+        if let Some(Hit::Knob(k) | Hit::Fader(k)) = at {
             let step = if self.shift { 0.005 } else { 0.02 };
             let v = self.params.knob(k).value() + dy.signum() * step;
             self.knob_once(k, v);
@@ -1213,9 +1396,13 @@ impl App {
                     a.pending = None;
                 }
             }
-            Key::Character(c) if c == " " && self.audio.is_some() => self.toggle_power(),
+            Key::Character(c) if c == " " && self.recorder().is_some() => self.rec_down(dock::Rec::Play, 0.0, 0.0, false),
+            Key::Character(c) if c.eq_ignore_ascii_case("r") && self.recorder().is_some() => self.rec_down(dock::Rec::Record, 0.0, 0.0, false),
+            Key::Home if self.recorder().is_some() => self.rec_down(dock::Rec::Home, 0.0, 0.0, false),
             Key::Escape if self.menu.is_some() => self.menu = None,
             Key::Escape if self.head_menu => self.head_menu = false,
+            Key::Escape if self.render_menu => self.render_menu = false,
+            Key::Escape if self.track_menu.is_some() => self.track_menu = None,
             Key::Escape if self.tuner_open => self.set_tuner(false),
             Key::ArrowLeft if ctrl => self.step_preset(-1),
             Key::ArrowRight if ctrl => self.step_preset(1),
@@ -1229,6 +1416,375 @@ impl App {
         true
     }
 
+    // ------------------------------------------------------------------ the recorder's dock
+
+    fn rec_down(&mut self, c: dock::Rec, x: f32, y: f32, double: bool) {
+        use crate::standalone::recorder::{State, LEVEL_UNITY};
+        use dock::Rec;
+        use Ordering::Relaxed;
+        let Some(r) = self.recorder().cloned() else { return };
+        let flip = |a: &std::sync::atomic::AtomicBool| a.fetch_xor(true, Relaxed);
+        let state = r.state();
+        if matches!(c, Rec::Play | Rec::Record) {
+            // a take gets the settings it starts with, and knows if they were others by the end
+            self.tell_recorder();
+        }
+        match c {
+            Rec::Toggle => {
+                self.dock_open = !self.dock_open;
+                self.render_menu = false;
+                self.track_menu = None;
+            }
+            Rec::Home => r.seek(if r.loop_on.load(Relaxed) && r.pos() > r.loop_a.load(Relaxed) { r.loop_a.load(Relaxed) as f64 } else { 0.0 }),
+            Rec::Play | Rec::Record if !self.audio_running() => self.flash("The audio is off: press the power button at the top right"),
+            Rec::Play if state != State::Stopped => r.stop(),
+            Rec::Play => r.play(),
+            Rec::Record => match state {
+                State::Recording => r.stop_recording(),
+                State::CountIn => r.stop(),
+                _ if r.armed().is_none() => {
+                    self.dock_open = true;
+                    self.flash("Arm a track first: the red dot beside its number");
+                }
+                _ if r.armed().is_some_and(|t| r.tracks[t].rendering.load(Relaxed) > 0) => self.flash("That track is still being saved with its new sound: try again in a moment"),
+                _ => r.record(),
+            },
+            Rec::Loop => {
+                let on = !flip(&r.loop_on);
+                if on && r.loop_b.load(Relaxed) <= r.loop_a.load(Relaxed) {
+                    // four bars from the one the playhead is in
+                    let a = (r.pos() as f64 / r.bar() + 1e-6).floor() * r.bar();
+                    r.loop_a.store(a.round() as i64, Relaxed);
+                    r.loop_b.store((a + 4.0 * r.bar()).round() as i64, Relaxed);
+                }
+            }
+            Rec::Click => {
+                flip(&r.metronome);
+            }
+            Rec::CountIn => {
+                flip(&r.count_in);
+            }
+            Rec::SyncFx => {
+                flip(&r.sync_fx);
+                self.sync_fx();
+            }
+            Rec::BpmDown | Rec::BpmUp => self.set_bpm((r.bpm.load(Relaxed) + if c == Rec::BpmUp { 1.0 } else { -1.0 }).round()),
+            Rec::Bpm if double => self.set_bpm(120.0),
+            Rec::Bpm => self.drag = Some(Drag::RecTempo { y, bpm: r.bpm.load(Relaxed) }),
+            Rec::Tap => {
+                let now = Instant::now();
+                if self.rec_taps.last().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(2)) {
+                    self.rec_taps.clear();
+                }
+                self.rec_taps.push(now);
+                let n = self.rec_taps.len();
+                if n > 8 {
+                    self.rec_taps.remove(0);
+                }
+                let n = self.rec_taps.len();
+                if n >= 2 {
+                    let s = now.duration_since(self.rec_taps[0]).as_secs_f32() / (n - 1) as f32;
+                    self.set_bpm((60.0 / s).round());
+                }
+            }
+            Rec::Signature => {
+                let n = crate::standalone::recorder::SIGNATURES.len() as u32;
+                r.signature.store((r.signature.load(Relaxed) + 1) % n, Relaxed);
+            }
+            Rec::Undo if state == State::Recording => {}
+            Rec::Undo => {
+                // (letting go first makes the changes to a selected track a step, so this takes those back)
+                self.let_go(true);
+                r.undo();
+            }
+            Rec::Render => self.render_menu = !self.render_menu,
+            Rec::RenderAs(f) => {
+                self.render_menu = false;
+                if state == State::Recording || state == State::CountIn {
+                    self.flash("Stop recording first, then render the mix");
+                } else if !r.mixing.load(Relaxed) {
+                    self.let_go(true);
+                    r.mix(f);
+                }
+            }
+            Rec::Input(t) => {
+                if state != State::Recording {
+                    r.tracks[t as usize].input.store(1 - r.input_of(t as usize), Relaxed);
+                }
+            }
+            Rec::Folder => {
+                let _ = std::fs::create_dir_all(r.dir());
+                let open = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+                if std::process::Command::new(open).arg(r.dir()).spawn().is_err() {
+                    self.flash(format!("Your takes are in {}", r.dir().display()));
+                }
+            }
+            Rec::Arm(t) => {
+                if state == State::Recording || (state == State::CountIn && r.wants_recording()) {
+                    return;
+                }
+                // one guitar, one armed track
+                for (i, k) in r.tracks.iter().enumerate() {
+                    k.armed.store(i == t as usize && !k.armed.load(Relaxed), Relaxed);
+                }
+            }
+            Rec::Mute(t) => {
+                flip(&r.tracks[t as usize].mute);
+            }
+            Rec::Solo(t) => {
+                flip(&r.tracks[t as usize].solo);
+            }
+            Rec::Mono(t) => {
+                flip(&r.tracks[t as usize].mono);
+            }
+            Rec::Level(t) if double => r.tracks[t as usize].level.store(LEVEL_UNITY, Relaxed),
+            Rec::Pan(t) if double => r.tracks[t as usize].pan.store(0.5, Relaxed),
+            Rec::Level(_) | Rec::Pan(_) | Rec::ClickLevel => {
+                if let Some((hit, track)) = self.rec_sliders.iter().find(|(h, _)| *h == Hit::Rec(c)).copied() {
+                    self.drag = Some(Drag::RecSlider { hit, track });
+                    self.rec_drag(x, y);
+                }
+            }
+            Rec::Load(t) => self.pick_file(Pick::Track(t), "Load a WAV, MP3 or FLAC file onto the track", "Audio files"),
+            Rec::Snap => {
+                flip(&r.snap);
+            }
+            Rec::Act(act) => {
+                if let Some((t, ..)) = self.track_menu.take() {
+                    self.track_act(t as usize, act);
+                }
+            }
+            Rec::Ruler if double => self.rec_view = None,
+            Rec::Ruler => self.drag = Some(Drag::RecRuler { from: x, moved: false }),
+            Rec::Lane(track) => self.drag = Some(Drag::RecLane { track, from: x, moved: false }),
+        }
+        r.touched();
+        self.save_at = Some(Instant::now() + Duration::from_millis(600));
+    }
+
+    fn rec_drag(&mut self, x: f32, y: f32) {
+        use crate::standalone::recorder::State;
+        use dock::Rec;
+        use Ordering::Relaxed;
+        let Some(r) = self.recorder().cloned() else { return };
+        match &self.drag {
+            Some(Drag::RecSlider { hit: Hit::Rec(c), track }) => {
+                let v = ((x - track.x) / track.w).clamp(0.0, 1.0);
+                // the notches hold a little
+                let stick = |v: f32, at: f32| if (v - at).abs() < 0.025 { at } else { v };
+                match *c {
+                    Rec::Level(t) => r.tracks[t as usize].level.store(stick(v, crate::standalone::recorder::LEVEL_UNITY), Relaxed),
+                    Rec::Pan(t) => r.tracks[t as usize].pan.store(stick(v, 0.5), Relaxed),
+                    _ => r.metro_level.store(v, Relaxed),
+                }
+            }
+            Some(Drag::RecTempo { y: y0, bpm }) => {
+                let k = if self.shift { 0.1 } else { 0.5 };
+                let v = bpm + (y0 - y) * k;
+                self.set_bpm(if self.shift { (v * 10.0).round() / 10.0 } else { v.round() });
+            }
+            Some(Drag::RecRuler { from, moved }) => {
+                let from = *from;
+                if *moved || (x - from).abs() > 4.0 {
+                    // from where the button went down to where the mouse is, each to the nearest beat with SNAP on
+                    let s = r.grid();
+                    let (a, b) = (dock::time_at(self, &r, from.min(x), s), dock::time_at(self, &r, from.max(x), s));
+                    r.mark(a, b.max(a + if s > 0.0 { s } else { r.rate.load(Relaxed) as f64 * 0.05 }));
+                    r.loop_on.store(true, Relaxed);
+                    self.drag = Some(Drag::RecRuler { from, moved: true });
+                }
+            }
+            Some(Drag::RecLane { track, from, moved }) => {
+                let (track, from) = (*track, *from);
+                if *moved || (x - from).abs() > 5.0 {
+                    let first = !*moved;
+                    self.drag = Some(Drag::RecLane { track, from, moved: true });
+                    if from < dock::STRIP {
+                        return;
+                    }
+                    let t = track as usize;
+                    if first && (matches!(r.state(), State::Recording | State::CountIn) || r.tracks[t].rendering.load(Relaxed) > 0) {
+                        self.flash(format!("Track {} can't be moved just now: wait until it is done", t + 1));
+                    } else if let Some(c) = r.clip(t).filter(|_| first || self.slide.is_some()) {
+                        let (_, len) = dock::view(self, &r);
+                        let to = c.start as f64 + ((x - from) / dock::lanes(self).w) as f64 * len;
+                        let s = r.grid();
+                        let to = if s > 0.0 { (to / s).round() * s } else { to };
+                        self.slide = Some((t, to.round().max(0.0) as i64, None));
+                    }
+                }
+            }
+            _ => {}
+        }
+        r.touched();
+        self.save_at = Some(Instant::now() + Duration::from_millis(600));
+    }
+
+    /// A line of a track's menu.
+    fn track_act(&mut self, t: usize, act: dock::Act) {
+        use crate::standalone::recorder::{Edit, State};
+        use dock::Act;
+        let Some(r) = self.recorder().cloned() else { return };
+        if matches!(r.state(), State::Recording | State::CountIn) && act != Act::Copy {
+            return self.flash("Stop recording first");
+        }
+        let marked = r.marked();
+        match (act, marked) {
+            (Act::Copy, _) => r.copy(t),
+            (Act::Paste, _) => r.paste(t, self.sound_now()),
+            (Act::Trim, Some((a, b))) => r.edit(t, Edit::Trim(a, b)),
+            (Act::Loop(n), Some((a, b))) => r.edit(t, Edit::Loop(a, b, n as i64)),
+            (Act::Cut | Act::Delete, _) => {
+                if act == Act::Cut {
+                    r.copy(t);
+                }
+                match marked {
+                    Some((a, b)) => r.edit(t, Edit::Delete(a, b)),
+                    None => {
+                        if r.selected() == Some(t) {
+                            self.let_go(false);
+                        }
+                        r.clear(t);
+                        self.flash(format!("Track {} {}: UNDO brings it back", t + 1, if act == Act::Cut { "cut, ready to paste" } else { "deleted" }));
+                    }
+                }
+            }
+            (Act::Trim | Act::Loop(_), None) => {}
+        }
+    }
+
+    // ---- a track's amp and effects
+
+    /// Every setting as it is, as a track keeps it.
+    fn sound_now(&self) -> crate::standalone::recorder::Sound {
+        crate::standalone::recorder::Sound { state: self.params.to_map(), preset: self.preset_name.clone(), ir_path: self.params.persisted.read().unwrap().ir_path.clone() }
+    }
+
+    /// The amp in use, as the tracks call it.
+    pub fn amp_name(&self) -> &'static str {
+        self.sound_now().amp()
+    }
+
+    fn tell_recorder(&mut self) {
+        self.told = Instant::now();
+        if let Some(r) = self.recorder() {
+            r.set_current(self.sound_now());
+        }
+    }
+
+    fn load_sound(&mut self, s: &crate::standalone::recorder::Sound) {
+        if s.ir_path != self.params.persisted.read().unwrap().ir_path && !s.ir_path.is_empty() {
+            match self.shared.load_user_ir(&s.ir_path) {
+                Ok(()) => self.params.persisted.write().unwrap().ir_path = s.ir_path.clone(),
+                Err(e) => self.flash(format!("Couldn't load the track's cab file: {e}")),
+            }
+        }
+        self.apply_state(&s.state, true);
+        self.preset_name = presets::current_name(&s.preset).to_string();
+        self.params.persisted.write().unwrap().preset = self.preset_name.clone();
+        self.dirty = false;
+    }
+
+    /// A click on a track: its settings go into the app, as from a preset; a click on it when they are there saves them with
+    /// the track, and the app's own come back.
+    fn select_track(&mut self, t: usize) {
+        use crate::standalone::recorder::State;
+        let Some(r) = self.recorder().cloned() else { return };
+        if matches!(r.state(), State::Recording | State::CountIn) {
+            return self.flash("Stop recording first, then click the track");
+        }
+        if r.selected() == Some(t) {
+            let changed = self.let_go(true);
+            return self.flash(if changed { format!("Track {}: new settings saved. Your own amp settings are back", t + 1) } else { format!("Track {} is as it was. Your own amp settings are back", t + 1) });
+        }
+        let Some(c) = r.clip(t) else {
+            return self.flash(format!("Track {} is empty: record something on it first", t + 1));
+        };
+        if c.dry.is_none() {
+            return self.flash(format!("Track {} is a file you loaded: it plays as it is, without the amp", t + 1));
+        }
+        if r.selected().is_some() {
+            self.tell_recorder();
+            r.deselect(true);
+        } else {
+            self.own = Some((self.sound_now(), self.dirty));
+        }
+        let s = match &c.sound {
+            Some(s) => {
+                self.flash(format!("Track {} loaded: {}. Press play and change what you like, then click the track again to save", t + 1, s.amp()));
+                (**s).clone()
+            }
+            None => {
+                self.flash(format!("Track {} is from before settings were kept, so it starts with the amp you have now", t + 1));
+                self.sound_now()
+            }
+        };
+        self.load_sound(&s);
+        r.select(t, s);
+        self.told = Instant::now();
+    }
+
+    /// Lets go of the selected track, if there is one: with `keep`, its settings are saved with it. Returns whether they
+    /// were changed.
+    fn let_go(&mut self, keep: bool) -> bool {
+        let Some(r) = self.recorder().filter(|r| r.selected().is_some()).cloned() else { return false };
+        self.tell_recorder();
+        let changed = r.deselect(keep);
+        if let Some((own, dirty)) = self.own.take() {
+            self.load_sound(&own);
+            self.dirty = dirty;
+        }
+        self.save_at = Some(Instant::now() + Duration::from_millis(600));
+        changed
+    }
+
+    /// The wheel turns sliders and the tempo, and zooms the timeline about the pointer.
+    fn rec_wheel(&mut self, c: dock::Rec, dy: f32) {
+        use dock::Rec;
+        use Ordering::Relaxed;
+        let Some(r) = self.recorder().cloned() else { return };
+        let up = dy.signum();
+        let nudge = |v: &atomic_float::AtomicF32| v.store((v.load(Relaxed) + up * 0.02).clamp(0.0, 1.0), Relaxed);
+        match c {
+            Rec::Level(t) => nudge(&r.tracks[t as usize].level),
+            Rec::Pan(t) => nudge(&r.tracks[t as usize].pan),
+            Rec::ClickLevel => nudge(&r.metro_level),
+            Rec::Bpm => self.set_bpm(r.bpm.load(Relaxed).round() + up),
+            Rec::Lane(_) | Rec::Ruler => {
+                let (a, len) = dock::view(self, &r);
+                let at = dock::time_at(self, &r, self.mouse.0, 0.0);
+                self.rec_view = None;
+                let whole = dock::view(self, &r).1;
+                let new = (len * if up > 0.0 { 0.8 } else { 1.25 }).max(r.beat() * 2.0);
+                if new < whole {
+                    self.rec_view = Some(((at - (at - a) * new / len).clamp(0.0, whole - new), new));
+                }
+            }
+            _ => return,
+        }
+        r.touched();
+        self.save_at = Some(Instant::now() + Duration::from_millis(600));
+    }
+
+    fn set_bpm(&mut self, bpm: f32) {
+        if let Some(r) = self.recorder() {
+            r.set_bpm(bpm);
+        }
+        self.sync_fx();
+    }
+
+    /// With SYNC FX on, the delay repeats on the beat and the auto wah sweeps once a beat.
+    fn sync_fx(&mut self) {
+        let Some(r) = self.recorder().filter(|r| r.sync_fx.load(Ordering::Relaxed)) else { return };
+        let beat = 60.0 / r.bpm.load(Ordering::Relaxed) as f64;
+        // inverse of spec::delay_time_ms
+        self.knob_once(Knob::Post(3, 0), ((beat * 1000.0 / 30.0).ln() / (1800.0f64 / 30.0).ln()) as f32);
+        let (lo, hi) = crate::spec::WAH_RATE;
+        if let Some(i) = crate::spec::PRE.iter().position(|e| e.id == "wah") {
+            self.knob_once(Knob::Pre(i, 2), (((1.0 / beat) / lo).ln() / (hi / lo).ln()) as f32);
+        }
+    }
+
     // ------------------------------------------------------------------ frame
 
     fn frame(&mut self) {
@@ -1239,6 +1795,26 @@ impl App {
             self.save_now();
         }
         self.poll_update();
+        let follow = self.recorder().is_some_and(|r| r.selected().is_some() || r.state() != crate::standalone::recorder::State::Stopped);
+        if follow && self.told.elapsed() > Duration::from_millis(120) {
+            self.tell_recorder();
+        }
+        // a track that was slid is there, or can't be
+        if let Some((t, to, Some(at))) = self.slide {
+            if at.elapsed() > Duration::from_millis(400) || self.recorder().and_then(|r| r.clip(t)).is_none_or(|c| c.start == to) {
+                self.slide = None;
+            }
+        }
+        if let Some(m) = self.recorder().and_then(|r| r.take_message()) {
+            self.flash(m);
+        }
+        let (want, dt) = (self.dock_open as i32 as f32, self.dock_at.elapsed().as_secs_f32().min(0.05));
+        self.dock_at = Instant::now();
+        if self.dock != want {
+            // (a frame of the software renderer is too slow to slide)
+            let step = if self.software_render() { 1.0 } else { dt / 0.17 };
+            self.dock = if want > self.dock { (self.dock + step).min(want) } else { (self.dock - step).max(want) };
+        }
         if self.message.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(4)) {
             self.message = None;
         }
@@ -1282,6 +1858,7 @@ impl App {
             let mut p = Painter::new(size, scale, &mut atlas, &tex_sizes, &mut keys);
             self.hits.clear();
             self.fader_tracks.clear();
+            self.rec_sliders.clear();
             pages::draw(self, &mut p, dt);
             (p.layer, p.shadow_jobs)
         };
@@ -1381,6 +1958,7 @@ impl WindowHandler for App {
                         self.mouse_down();
                         self.follow_size(window);
                     }
+                    MouseEvent::ButtonPressed { button: MouseButton::Right, .. } => self.right_down(),
                     MouseEvent::ButtonReleased { button: MouseButton::Left, .. } => {
                         self.mouse_up();
                         self.follow_size(window);
@@ -1437,6 +2015,9 @@ impl WindowHandler for App {
                 if let Some(a) = self.audio.as_mut() {
                     a.host.stop();
                 }
+                if let Some(r) = self.recorder() {
+                    r.quit();
+                }
                 EventStatus::Captured
             }
             _ => EventStatus::Ignored,
@@ -1458,6 +2039,8 @@ struct UiState {
     #[serde(default)]
     page: usize,
     #[serde(default)]
+    dock_open: bool,
+    #[serde(default)]
     audio: Option<crate::standalone::AudioSettings>,
     #[serde(default)]
     auto_update: bool,
@@ -1466,7 +2049,7 @@ struct UiState {
 }
 
 fn ui_state_path() -> std::path::PathBuf {
-    presets::app_dir().join("jwala-rs.json")
+    presets::app_dir().join("tube-foundry.json")
 }
 
 fn load_ui_state() -> UiState {
@@ -1551,7 +2134,7 @@ fn parent_client_size(_hwnd: isize) -> Option<(u32, u32)> {
 /// Neither a GPU nor the software renderer could start. Tell the user once; the window stays
 /// blank but the app (or the host) keeps running.
 fn renderer_failed(err: &str) {
-    eprintln!("Jwala: no renderer available: {err}");
+    eprintln!("Tube Foundry: no renderer available: {err}");
     crate::UI_READY.store(true, std::sync::atomic::Ordering::Relaxed);
     #[cfg(windows)]
     {
@@ -1561,9 +2144,9 @@ fn renderer_failed(err: &str) {
         }
         let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
         let text = w(&format!(
-            "Jwala couldn't start its display: no DirectX 12 / Vulkan graphics, and the Windows software renderer (WARP) wasn't available either.\n\nThe audio keeps working; updating the graphics driver usually fixes the display.\n\nDetails: {err}"
+            "Tube Foundry couldn't start its display: no DirectX 12 / Vulkan graphics, and the Windows software renderer (WARP) wasn't available either.\n\nThe audio keeps working; updating the graphics driver usually fixes the display.\n\nDetails: {err}"
         ));
-        unsafe { MessageBoxW(0, text.as_ptr(), w("Jwala").as_ptr(), 0x30 /* MB_ICONWARNING */) };
+        unsafe { MessageBoxW(0, text.as_ptr(), w("Tube Foundry").as_ptr(), 0x30 /* MB_ICONWARNING */) };
     }
 }
 
@@ -1649,7 +2232,7 @@ unsafe fn refresh_taskbar_button(top: isize) {
 fn set_window_icon(_handle: RawWindowHandle) {
     use objc::runtime::Object;
     use objc::{class, msg_send, sel, sel_impl};
-    const PNG: &[u8] = include_bytes!("../../../assets/appicon/jwala_512.png");
+    const PNG: &[u8] = include_bytes!("../../../assets/appicon/foundry_512.png");
     unsafe {
         let data: *mut Object = msg_send![class!(NSData), dataWithBytes: PNG.as_ptr() length: PNG.len()];
         if data.is_null() {
@@ -1667,8 +2250,8 @@ fn set_window_icon(_handle: RawWindowHandle) {
 }
 
 /// Gives the standalone's top-level X11 window the app icon (`_NET_WM_ICON`, for the title bar,
-/// taskbar and Alt+Tab) and a `WM_CLASS` of `jwala`/`Jwala`, so desktops that match windows to
-/// `.desktop` files (GNOME) pick up the installed `jwala.desktop` icon. nih-plug's window sets neither.
+/// taskbar and Alt+Tab) and a `WM_CLASS` of `tube-foundry`/`TubeFoundry`, so desktops that match windows to
+/// `.desktop` files (GNOME) pick up the installed `tube-foundry.desktop` icon. nih-plug's window sets neither.
 #[cfg(all(unix, not(target_os = "macos")))]
 fn set_window_icon(handle: RawWindowHandle) {
     use std::ffi::{c_char, c_int, c_uchar, c_uint, c_ulong, c_void};
@@ -1687,12 +2270,12 @@ fn set_window_icon(handle: RawWindowHandle) {
     const XA_WM_CLASS: c_ulong = 67;
     const PROP_MODE_REPLACE: c_int = 0;
     const PNGS: [&[u8]; 6] = [
-        include_bytes!("../../../assets/appicon/jwala_16.png"),
-        include_bytes!("../../../assets/appicon/jwala_32.png"),
-        include_bytes!("../../../assets/appicon/jwala_48.png"),
-        include_bytes!("../../../assets/appicon/jwala_64.png"),
-        include_bytes!("../../../assets/appicon/jwala_128.png"),
-        include_bytes!("../../../assets/appicon/jwala_256.png"),
+        include_bytes!("../../../assets/appicon/foundry_16.png"),
+        include_bytes!("../../../assets/appicon/foundry_32.png"),
+        include_bytes!("../../../assets/appicon/foundry_48.png"),
+        include_bytes!("../../../assets/appicon/foundry_64.png"),
+        include_bytes!("../../../assets/appicon/foundry_128.png"),
+        include_bytes!("../../../assets/appicon/foundry_256.png"),
     ];
 
     let view: c_ulong = match handle {
@@ -1715,7 +2298,7 @@ fn set_window_icon(handle: RawWindowHandle) {
             ((a as c_ulong) << 24) | ((r as c_ulong) << 16) | ((g as c_ulong) << 8) | b as c_ulong
         }));
     }
-    let class = b"jwala\0Jwala\0";
+    let class = b"tube-foundry\0TubeFoundry\0";
     unsafe {
         // our own connection: baseview's is busy on its event thread
         let dpy = XOpenDisplay(std::ptr::null());

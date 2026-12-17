@@ -184,7 +184,7 @@ impl Renderer {
         }))
         .map_err(|e| e.to_string())?;
         // wgpu panics on uncaptured errors by default; inside a host that would take the DAW down
-        device.on_uncaptured_error(std::sync::Arc::new(|e| eprintln!("Jwala GPU error: {e}")));
+        device.on_uncaptured_error(std::sync::Arc::new(|e| eprintln!("Tube Foundry GPU error: {e}")));
 
         let caps = surface.get_capabilities(&adapter);
         if caps.formats.is_empty() || caps.alpha_modes.is_empty() {
@@ -207,7 +207,7 @@ impl Renderer {
         surface.configure(&device, &config);
         // one line for bug reports: which adapter, and how the window surface is set up
         eprintln!(
-            "Jwala: renderer {} ({:?}, {:?}), {:?}, alpha {:?} of {:?}, {}x{} px",
+            "Tube Foundry: renderer {} ({:?}, {:?}), {:?}, alpha {:?} of {:?}, {}x{} px",
             info.name, info.backend, info.device_type, config.format, config.alpha_mode, caps.alpha_modes, config.width, config.height
         );
 
@@ -559,7 +559,7 @@ impl Renderer {
             other => {
                 static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                 if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    eprintln!("Jwala: surface not ready ({other:?}), retrying");
+                    eprintln!("Tube Foundry: surface not ready ({other:?}), retrying");
                 }
                 self.surface.configure(&self.device, &self.config);
                 return false;
@@ -637,7 +637,7 @@ impl Renderer {
         self.queue.submit([enc.finish()]);
         self.queue.present(frame);
         if !crate::UI_READY.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            eprintln!("Jwala: first frame presented ({} draws)", layer.inst.len());
+            eprintln!("Tube Foundry: first frame presented ({} draws)", layer.inst.len());
         }
         true
     }

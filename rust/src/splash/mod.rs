@@ -1,4 +1,4 @@
-//! Startup splash for the standalone: a small borderless card with the Jwala logo and the version,
+//! Startup splash for the standalone: a small borderless card with the Tube Foundry logo and the version,
 //! shown while the editor decodes its assets and starts the GPU. It goes once the editor presents
 //! its first frame (`crate::UI_READY`), or after a timeout so it can never linger; the main window
 //! stays hidden until then (`crate::reveal`).
@@ -19,8 +19,8 @@ mod macos;
 #[cfg(windows)]
 mod windows;
 
-const LOGO: &[u8] = include_bytes!("../../../assets/appicon/jwala_512.png");
-/// The "Jwala" wordmark (see `crate::logo`).
+const LOGO: &[u8] = include_bytes!("../../../assets/appicon/foundry_512.png");
+/// The "TUBE FOUNDRY" wordmark (see `crate::logo`).
 const NAME: &[u8] = include_bytes!("../../../assets/logo_splash.png");
 
 /// Card size and margin for its shadow, in logical px.
@@ -147,7 +147,7 @@ pub(crate) fn compose(scale: f32, translucent: bool) -> Option<Card> {
     let (hw, hh, r) = (s(CARD_W) / 2.0, s(CARD_H) / 2.0, s(radius));
     let card_top = cy - hh;
 
-    let (top, bottom, edge) = (rgb(0x222226), rgb(0x0f0f11), rgb(0xffffff));
+    let (top, bottom, edge) = (rgb(0x3a312a), rgb(0x171210), rgb(0xff9634));
     for y in 0..h {
         for x in 0..w {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
@@ -166,7 +166,7 @@ pub(crate) fn compose(scale: f32, translucent: bool) -> Option<Card> {
                 c.blend(x, y, col, cover);
                 // a faint 1px rim
                 let rim = (1.0 - (d + s(1.0)).abs() / s(1.0)).clamp(0.0, 1.0);
-                c.blend(x, y, edge, 0.07 * rim);
+                c.blend(x, y, edge, 0.22 * rim);
             }
         }
     }
@@ -194,17 +194,16 @@ pub(crate) fn compose(scale: f32, translucent: bool) -> Option<Card> {
         let name = image::imageops::resize(&name, nw, nh, image::imageops::FilterType::Lanczos3);
         let nx = (cx - s(SPLASH_ADVANCE) / 2.0).round() - s(SPLASH_ORIGIN.0).round();
         let ny = (below + s(48.0) - s(SPLASH_ORIGIN.1)).round();
-        let color = rgb(0xf2f2f2);
         for (x, y, p) in name.enumerate_pixels() {
             let (px, py) = (nx + x as f32, ny + y as f32);
             if px >= 0.0 && py >= 0.0 {
-                c.blend(px as usize, py as usize, color, p[3] as f32 / 255.0);
+                c.blend(px as usize, py as usize, [p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0], p[3] as f32 / 255.0);
             }
         }
     }
     if let Some(font) = version_font().as_ref() {
-        let version = format!("v{}", env!("CARGO_PKG_VERSION"));
-        draw_text(&mut c, font, &version, s(13.0), cx, below + s(78.0), rgb(0x8a8a90), s(1.0));
+        let version = format!("v{}.{}", env!("CARGO_PKG_VERSION_MAJOR"), env!("CARGO_PKG_VERSION_MINOR"));
+        draw_text(&mut c, font, &version, s(13.0), cx, below + s(78.0), rgb(0x9c8c78), s(1.0));
     }
     Some(c)
 }

@@ -1,4 +1,4 @@
-//! The "Jwala" wordmark, pre-rendered in Segoe Script Bold so it looks the same on every platform
+//! The "Tube Foundry" wordmark, drawn by `tools/foundry_art.py` (the notes and code below are the original Jwala one's, in Segoe Script Bold, so it looks the same on every platform
 //! (the font itself is Windows-only and can't be shipped). Two images in `assets/`:
 //!
 //! - `logo_header.png`: the editor header's logo exactly as the UI used to draw it live (GDI+-style
@@ -12,16 +12,16 @@
 pub(crate) const BAKE: f32 = 4.0;
 
 /// Where `logo_header.png` goes in the header (logical px: x, y, w, h).
-pub(crate) const HEADER: (f32, f32, f32, f32) = (14.0, 6.0, 104.0, 52.0);
+pub(crate) const HEADER: (f32, f32, f32, f32) = (12.0, 7.0, 236.0, 52.0);
 /// The header logo's baseline (logical y) and the x where text after it may start.
-pub(crate) const HEADER_BASELINE: f32 = 39.92;
-pub(crate) const HEADER_END: f32 = 105.07;
+pub(crate) const HEADER_BASELINE: f32 = 44.0;
+pub(crate) const HEADER_END: f32 = 222.0;
 
 /// `logo_splash.png`: its size, the pen origin's x offset and the baseline's y offset inside it,
 /// and the text's advance width (logical px at the splash's 34 px).
-pub(crate) const SPLASH_SIZE: (f32, f32) = (118.0, 59.0);
-pub(crate) const SPLASH_ORIGIN: (f32, f32) = (2.0, 40.0);
-pub(crate) const SPLASH_ADVANCE: f32 = 111.01;
+pub(crate) const SPLASH_SIZE: (f32, f32) = (216.25, 36.75);
+pub(crate) const SPLASH_ORIGIN: (f32, f32) = (0.0, 31.25);
+pub(crate) const SPLASH_ADVANCE: f32 = 216.25;
 
 #[cfg(all(test, windows))]
 mod bake {

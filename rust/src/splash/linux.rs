@@ -96,9 +96,9 @@ fn run() {
             &mut attrs,
         );
 
-        let title = c"Jwala";
+        let title = c"Tube Foundry";
         xlib::XStoreName(dpy, win, title.as_ptr() as *mut c_char);
-        let class = b"jwala\0Jwala\0";
+        let class = b"tube-foundry\0TubeFoundry\0";
         xlib::XChangeProperty(dpy, win, xlib::XA_WM_CLASS, xlib::XA_STRING, 8, xlib::PropModeReplace, class.as_ptr(), class.len() as c_int);
         set_atoms(dpy, win, "_NET_WM_WINDOW_TYPE", &[atom(dpy, "_NET_WM_WINDOW_TYPE_SPLASH")]);
         set_atoms(dpy, win, "_NET_WM_STATE", &[atom(dpy, "_NET_WM_STATE_ABOVE"), atom(dpy, "_NET_WM_STATE_SKIP_TASKBAR")]);
