@@ -59,7 +59,9 @@ credit="Tube Foundry is a fork of Jwala by gvrocksnow, created by Ray-Ray Lalond
 r=$(mktemp -d); trap 'rm -rf "$r" "${p:-}"' EXIT
 install -Dm755 target/release/tube-foundry "$r/usr/lib/tube-foundry/tube-foundry"
 install -Dm755 packaging/linux/tube-foundry.sh "$r/usr/bin/tube-foundry"
-install -Dm644 packaging/linux/$id.desktop "$r/usr/share/applications/$id.desktop"
+# full path, so a copy in ~/.local/bin (an older install) is not started instead
+sed "s|^Exec=tube-foundry|Exec=/usr/bin/tube-foundry|" packaging/linux/$id.desktop > "$r/usr/share/applications/$id.desktop"
+chmod 644 "$r/usr/share/applications/$id.desktop"
 install -Dm644 packaging/linux/$id.metainfo.xml "$r/usr/share/metainfo/$id.metainfo.xml"
 for n in 16 24 32 48 64 128 256 512; do
     install -Dm644 "../assets/appicon/foundry_$n.png" "$r/usr/share/icons/hicolor/${n}x${n}/apps/$id.png"
