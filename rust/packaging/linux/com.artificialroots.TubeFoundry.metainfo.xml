@@ -36,12 +36,15 @@
   </categories>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="1.2.0" date="2026-12-31">
+    <release version="1.4.0" date="2026-12-17">
       <description>
         <ul>
+          <li>MOLTEN and BLACKIRON tuned against captures of the real amps; their GAIN and PREAMP knobs now act like the real ones.</li>
+          <li>Every built-in cabinet is a real recording: 4x12 V30, 4x12 OPEN, 2x12 ALNICO, 2x12 V30 and 1x12 OPEN. LOAD IR still loads your own.</li>
           <li>The recorder has eight tracks.</li>
           <li>INPUT is a plain input level and OUTPUT a plain output level.</li>
-          <li>Installers for Linux: a .deb package and Flatpak.</li>
+          <li>A bigger HEAD menu.</li>
+          <li>Installers for Linux: .deb packages and Flatpak.</li>
         </ul>
       </description>
     </release>

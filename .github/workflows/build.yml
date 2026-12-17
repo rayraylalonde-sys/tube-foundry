@@ -1,4 +1,4 @@
-# Builds Tube Foundry for Linux: the standalone and plugin .deb packages, a plain .tar.gz, and a test Flatpak bundle.
+# Builds Tube Foundry for Linux: the standalone and plugin .deb packages, a plain .tar.gz, and a Flatpak bundle.
 # Runs on every pull request, and by hand (Actions → Build → Run workflow). Filling in "Release tag" (or pushing a
 # `v*` tag) also attaches the packages to a GitHub release for that tag.
 name: Build
@@ -105,6 +105,7 @@ jobs:
 
             - **tube-foundry_${{ env.VERSION }}_amd64.deb**: the app with the recorder. Double-click to install (Ubuntu, Kubuntu, Debian, Mint).
             - **tube-foundry-plugin_${{ env.VERSION }}_amd64.deb**: the VST3 and CLAP plugin for your DAW, without the recorder.
+            - **tube-foundry-${{ env.VERSION }}.flatpak**: the app as a Flatpak, for any distro. Install with `flatpak install --user tube-foundry-${{ env.VERSION }}.flatpak` (needs Flathub set up).
             - **tube-foundry-${{ env.VERSION }}-linux-x64.tar.gz**: both, for other distros.
 
             Tube Foundry is a fork of [Jwala](https://github.com/gvrocksnow/jwala-amp-sim) by gvrocksnow, created by Ray-Ray Lalonde ([artificialroots.com](https://www.artificialroots.com/)). It is not affiliated with or distributed by the Jwala project. Thanks to gvrocksnow and the Jwala contributors.
@@ -114,23 +115,47 @@ jobs:
             rust/dist/SHA256SUMS
 
   flatpak:
+    # on the runner itself (not in a container), so there's room: the Rust build inside flatpak-builder needs more disk
+    # than the Flatpak container image leaves
     runs-on: ubuntu-latest
-    container:
-      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-25.08
-      options: --privileged
     steps:
+      - name: Make room
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
       - uses: actions/checkout@v4
+      - name: Install flatpak-builder and the runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder python3-aiohttp python3-tomlkit python3-yaml
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub org.freedesktop.Platform//25.08 org.freedesktop.Sdk//25.08 org.freedesktop.Sdk.Extension.rust-stable//25.08
       - name: Cargo sources for the offline build
         run: |
-          pip3 install --break-system-packages aiohttp tomlkit PyYAML || pip3 install aiohttp tomlkit PyYAML
           curl -sSLO https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/master/cargo/flatpak-cargo-generator.py
           python3 flatpak-cargo-generator.py rust/Cargo.lock -o rust/packaging/flatpak/cargo-sources.json
-      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
-        with:
-          bundle: tube-foundry.flatpak
-          manifest-path: rust/packaging/flatpak/com.artificialroots.TubeFoundry.yml
-          cache-key: flatpak-builder-${{ github.sha }}
+      - name: Version
+        env:
+          TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name || '') }}
+        run: |
+          v="${TAG#v}"; [ -n "$v" ] || v=$(perl -ne 'if (/^version = "([^"]*)"/) { print $1; exit }' rust/Cargo.toml)
+          echo "VERSION=$v" >> "$GITHUB_ENV"
+      - name: Build the bundle
+        run: |
+          # everything flatpak-builder writes goes outside the checkout, which the manifest copies in as the source
+          t="$RUNNER_TEMP"
+          flatpak-builder --user --force-clean --disable-rofiles-fuse --state-dir="$t/state" --repo="$t/repo" "$t/build" rust/packaging/flatpak/com.artificialroots.TubeFoundry.yml
+          flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo "$t/repo" "tube-foundry-$VERSION.flatpak" com.artificialroots.TubeFoundry
+          ls -la *.flatpak
       - uses: actions/upload-artifact@v4
         with:
-          name: tube-foundry-cargo-sources
-          path: rust/packaging/flatpak/cargo-sources.json
+          name: tube-foundry-${{ env.VERSION }}-flatpak
+          path: |
+            tube-foundry-*.flatpak
+            rust/packaging/flatpak/cargo-sources.json
+      - name: Attach to release
+        if: inputs.tag != '' || startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: tube-foundry-*.flatpak
