@@ -67,22 +67,24 @@ pub fn reverb_decay_s(v: f32) -> f64 {
 // ------------------------------------------------------------------ global / amp / cab
 
 pub const GLOBALS: [ParamSpec; 3] = [
-    p("INPUT", 0.5, |v| if v < 0.001 { "OFF".into() } else { ten(v) }),
+    p("INPUT", 0.5, |v| format!("{:+.1} dB", input_db(v))),
     p("GATE", 0.25, |v| if v < 0.01 { "OFF".into() } else { format!("{:.0} dB", -80.0 + 50.0 * v) }),
-    p("OUTPUT", 0.6, |v| format!("{:.1} dB", -40.0 + 46.0 * v)),
+    p("OUTPUT", 0.6, |v| format!("{:.1} dB", output_db(v))),
 ];
 
-/// How strong the guitar is when it gets to the amp, which decides how hard it drives it. Not on the panel: it stays where it
-/// was set, and INPUT turns the sound up and down around it without changing the amp's crunch (`loudness`).
-pub const GUITAR: ParamSpec = p("GUITAR", 0.5, |v| format!("{:+.1} dB", guitar_db(v)));
-
-pub fn guitar_db(guitar: f32) -> f32 {
-    -12.0 + 24.0 * guitar
+/// INPUT: the level the guitar goes into the pedals and the amp at, so it also sets how hard it drives them.
+pub fn input_db(input: f32) -> f32 {
+    -12.0 + 24.0 * input
 }
 
-/// What INPUT does to the sound coming out: nothing where it equals `guitar`, up to 6 dB more above it, and down to silence
-/// below it.
-pub fn loudness(input: f32, guitar: f32) -> f64 {
+/// OUTPUT: the level of what comes out.
+pub fn output_db(output: f32) -> f32 {
+    -40.0 + 46.0 * output
+}
+
+/// What 1.1's INPUT did to the sound coming out, when the amp was driven at a hidden, fixed level (`guitar`): nothing where
+/// INPUT equalled it, up to 6 dB more above it, and down to silence below it. Only used to bring 1.1 settings over.
+pub fn loudness_1_1(input: f32, guitar: f32) -> f64 {
     if input >= guitar {
         let up = (input - guitar) / (1.0 - guitar).max(1e-3);
         return 10f64.powf(6.0 * up as f64 / 20.0);

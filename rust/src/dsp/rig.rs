@@ -219,10 +219,9 @@ impl Rig {
 
     fn process_chunk(&mut self, input: &[f32], l: &mut [f32], r: &mut [f32], st: &RigState, muted: bool) {
         let n = input.len();
-        // the amp is always driven at the guitar's own level; INPUT is applied at the far end, so it can't change the crunch
-        let t_in = db(spec::guitar_db(st.guitar) as f64);
-        let loud = spec::loudness(st.input, st.guitar);
-        let t_out = if st.output < 0.001 || muted { 0.0 } else { db(-40.0 + 46.0 * st.output as f64) * loud };
+        // INPUT is the level going in (and so how hard the amp is driven); OUTPUT the level coming out
+        let t_in = db(spec::input_db(st.input) as f64);
+        let t_out = if st.output < 0.001 || muted { 0.0 } else { db(spec::output_db(st.output) as f64) };
         let gate_thr = if st.gate < 0.01 { 0.0 } else { db(-80.0 + 50.0 * st.gate as f64) };
 
         // input gain, DC/rumble block, noise gate, base-rate pedals (compressor)
@@ -322,7 +321,7 @@ impl Rig {
         let m = &mut self.meters;
         // up at once, down 20 dB a second whatever the block size, so a pick's peak stays long enough to be seen
         let fall = 10f32.powf(-(n as f32) / self.sample_rate as f32);
-        m.input = (in_pk * loud as f32).max(m.input * fall);
+        m.input = in_pk.max(m.input * fall);
         m.out_l = pl.max(m.out_l * fall);
         m.out_r = pr.max(m.out_r * fall);
     }
@@ -334,12 +333,13 @@ mod input_tests {
     use super::*;
     use std::collections::HashMap;
 
-    /// A decaying chord through the preset, with INPUT and the guitar's level where told (`None`: settings from before 1.1).
-    fn play(preset: &str, input: f32, guitar: Option<f32>) -> Vec<f32> {
+    /// A decaying chord through the preset, with the settings in `set` on top of it.
+    fn play(preset: &str, set: &[(&str, f32)]) -> Vec<f32> {
         const FS: f64 = 48000.0;
         let mut m: HashMap<String, f32> = crate::presets::factory(preset).unwrap();
-        m.extend([("global.INPUT".to_string(), input), ("global.GATE".to_string(), 0.0), ("global.OUTPUT".to_string(), 0.5), ("cab.ON".to_string(), 0.0)]);
-        m.extend(guitar.map(|g| ("global.GUITAR".to_string(), g)));
+        m.extend([("global.GATE".to_string(), 0.0), ("global.OUTPUT".to_string(), 0.5), ("cab.ON".to_string(), 0.0)]);
+        m.extend(set.iter().map(|(k, v)| (k.to_string(), *v)));
+        crate::presets::upgrade(&mut m);
         let st = RigState::from_map(&m);
         let mut rig = Rig::new(FS, &st, 512);
         let dry: Vec<f32> = (0..96000).map(|i| { let t = i as f64 / FS; (0.25 * (-1.5 * t).exp() * [110.0, 164.8, 220.0].iter().map(|f| (std::f64::consts::TAU * f * t).sin()).sum::<f64>()) as f32 }).collect();
@@ -356,30 +356,42 @@ mod input_tests {
         (x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / x.len() as f64).sqrt()
     }
 
-    #[test]
-    fn input_only_changes_the_loudness() {
-        for preset in ["Blackiron Crunch", "Molten Lead", "Molten Clean", "Acoustic 1"] {
-            let at = play(preset, 0.2, Some(0.2));
-            // the same sound exactly as 1.0 made with INPUT there
-            assert_eq!(at, play(preset, 0.2, None), "{preset}");
-            for input in [0.02f32, 0.1, 0.6, 1.0] {
-                let x = play(preset, input, Some(0.2));
-                let g = rms(&x) / rms(&at);
-                let off: Vec<f32> = x.iter().zip(&at).map(|(a, b)| a - (*b as f64 * g) as f32).collect();
-                let diff = 20.0 * (rms(&off) / rms(&x)).log10();
-                assert!((g / crate::spec::loudness(input, 0.2) - 1.0).abs() < 0.02, "{preset} {input}: {g}");
-                assert!(diff < -60.0, "{preset} at {input} sounds different: {diff:.1} dB");
-            }
-            assert!(rms(&play(preset, 0.0, Some(0.2))) == 0.0);
-        }
+    /// How far `x` is from `y` turned up or down to match it, in dB below `x`.
+    fn unlike(x: &[f32], y: &[f32]) -> f64 {
+        let g = rms(x) / rms(y);
+        let off: Vec<f32> = x.iter().zip(y).map(|(a, b)| a - (*b as f64 * g) as f32).collect();
+        20.0 * (rms(&off) / rms(x)).log10()
     }
 
     #[test]
-    fn loudness_is_smooth_and_rises() {
-        for g in [0.0f32, 0.195, 0.5, 1.0] {
-            assert!((crate::spec::loudness(g, g) - 1.0).abs() < 1e-9);
-            let v: Vec<f64> = (0..=100).map(|i| crate::spec::loudness(i as f32 / 100.0, g)).collect();
-            assert!(v.windows(2).all(|w| w[1] >= w[0]), "{g}");
+    fn input_drives_the_amp() {
+        let soft = play("Molten Lead", &[("global.INPUT", 0.2)]);
+        let hard = play("Molten Lead", &[("global.INPUT", 0.8)]);
+        // more INPUT is more distortion, not just more volume
+        assert!(unlike(&hard, &soft) > -30.0, "{:.1} dB", unlike(&hard, &soft));
+    }
+
+    #[test]
+    fn output_only_changes_the_level() {
+        let a = play("Blackiron Crunch", &[("global.OUTPUT", 0.5)]);
+        let b = play("Blackiron Crunch", &[("global.OUTPUT", 0.7)]);
+        assert!(unlike(&b, &a) < -60.0);
+        let g = 20.0 * (rms(&b) / rms(&a)).log10();
+        assert!((g - 46.0 * 0.2).abs() < 0.1, "{g:.2} dB");
+    }
+
+    #[test]
+    fn settings_from_1_1_sound_the_same() {
+        for preset in ["Blackiron Crunch", "Molten Lead", "Molten Clean", "Acoustic 1"] {
+            for (input, guitar) in [(0.2f32, 0.2f32), (0.6, 0.2), (0.25, 0.3), (0.195, 0.195)] {
+                // what 1.1 made: the amp driven at GUITAR, then turned up or down by INPUT
+                let want = play(preset, &[("global.INPUT", guitar)]);
+                let loud = crate::spec::loudness_1_1(input, guitar);
+                let got = play(preset, &[("global.INPUT", input), ("global.GUITAR", guitar)]);
+                assert!(unlike(&got, &want) < -60.0, "{preset} {input} {guitar}");
+                let g = rms(&got) / (rms(&want) * loud);
+                assert!((g - 1.0).abs() < 0.01, "{preset} {input} {guitar}: {g}");
+            }
         }
     }
 }

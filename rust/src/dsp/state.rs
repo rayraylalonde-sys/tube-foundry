@@ -102,8 +102,6 @@ pub struct EqState {
 #[derive(Clone, Copy, Default)]
 pub struct RigState {
     pub input: f32,
-    /// The level the amp is driven at (`spec::GUITAR`).
-    pub guitar: f32,
     pub gate: f32,
     pub output: f32,
     pub amp: AmpState,
@@ -121,8 +119,6 @@ impl RigState {
         let get = |k: &str, def: f32| d.get(k).copied().unwrap_or(def);
         let mut s = RigState {
             input: get("global.INPUT", spec::GLOBALS[0].default),
-            // (settings from before 1.1 drove the amp with INPUT)
-            guitar: get("global.GUITAR", get("global.INPUT", spec::GUITAR.default)),
             gate: get("global.GATE", spec::GLOBALS[1].default),
             output: get("global.OUTPUT", spec::GLOBALS[2].default),
             ..Default::default()
